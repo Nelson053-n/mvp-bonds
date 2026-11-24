@@ -3,9 +3,11 @@
 import time
 from datetime import date, timedelta
 
+import httpx
 import pytest
 
-from app.api import bond_pages
+from app.api import bond_pages, bonds
+from app.config import settings
 from app.exceptions import PriceNotFoundError
 from app.models import BondSnapshot
 from app.services.moex_service import moex_service
@@ -283,6 +285,43 @@ async def test_catalog_yield_map(client):
     assert 'id="strat-chips"' in html
     assert "Дюрация" in html
     assert "При&nbsp;+2%" in html
+
+
+async def test_catalog_loads_both_boards_via_moex_service(monkeypatch):
+    requested = []
+
+    async def fetch(url):
+        board = url.split("/boards/")[1].split("/")[0]
+        requested.append(url)
+        return {
+            "securities": {"columns": ["SECID", "PREVLEGALCLOSEPRICE"], "data": [[board, 99.0]]},
+        }
+
+    def separate_client(*args, **kwargs):
+        pytest.fail("The catalog must use the verified shared MOEX connection")
+
+    monkeypatch.setattr(settings, "moex_base_url", "https://iss.moex.com/iss")
+    monkeypatch.setattr(moex_service, "_fetch", fetch)
+    monkeypatch.setattr(httpx, "AsyncClient", separate_client)
+    results = await bonds._fetch_all_bonds()
+    assert [row["board"] for row in results] == ["TQOB", "TQCB"]
+    assert {url.split("/securities.json")[0] for url in requested} == {
+        f"{settings.moex_base_url}/engines/stock/markets/bonds/boards/{board}"
+        for board in ("TQOB", "TQCB")
+    }
+
+
+async def test_catalog_upstream_failure_is_not_cached(client, monkeypatch):
+    async def unavailable():
+        return []
+
+    monkeypatch.setattr(bond_pages, "_catalog_bonds", unavailable)
+    response = await client.get("/bond")
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert "Каталог временно недоступен" in response.text
+    assert "0 торгуемых выпусков" not in response.text
+    assert bond_pages._catalog_cache is None
 
 
 def test_macaulay_duration():

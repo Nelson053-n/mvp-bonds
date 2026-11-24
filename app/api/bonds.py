@@ -5,10 +5,11 @@ import time
 from datetime import date, timedelta
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.deps import get_current_user, get_optional_user
+from app.config import settings
+from app.exceptions import MOEXError
 from app.services.moex_service import moex_service
 
 logger = logging.getLogger(__name__)
@@ -120,11 +121,9 @@ def _parse_date_safe(value: str | None) -> date | None:
         return None
 
 
-async def _fetch_board(
-    client: httpx.AsyncClient, board: str
-) -> list[dict[str, Any]]:
+async def _fetch_board(board: str) -> list[dict[str, Any]]:
     url = (
-        f"https://iss.moex.com/iss/engines/stock/markets/bonds"
+        f"{settings.moex_base_url}/engines/stock/markets/bonds"
         f"/boards/{board}/securities.json"
         f"?iss.meta=off&iss.only=securities,marketdata"
         f"&securities.columns=SECID,SHORTNAME,PREVLEGALCLOSEPRICE,"
@@ -133,10 +132,8 @@ async def _fetch_board(
         f"&limit=1000"
     )
     try:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
+        data = await moex_service._fetch(url)
+    except MOEXError as exc:
         logger.warning("Failed to fetch bonds board=%s: %s", board, exc)
         return []
 
@@ -215,11 +212,7 @@ async def _fetch_board(
 
 
 async def _fetch_all_bonds() -> list[dict[str, Any]]:
-    async with httpx.AsyncClient(timeout=20) as client:
-        ofz, corp = await asyncio.gather(
-            _fetch_board(client, "TQOB"),
-            _fetch_board(client, "TQCB"),
-        )
+    ofz, corp = await asyncio.gather(_fetch_board("TQOB"), _fetch_board("TQCB"))
     all_bonds = ofz + corp
 
     # Convert face_value from native currency to RUB for non-RUB bonds

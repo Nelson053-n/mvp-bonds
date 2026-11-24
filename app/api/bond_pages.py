@@ -1182,6 +1182,13 @@ async def bonds_catalog() -> HTMLResponse:
         return HTMLResponse(_catalog_cache[0], headers=_PUBLIC_CACHE)
 
     bonds = await _catalog_bonds()
+    if not bonds:
+        html = error_page_html(
+            "⏳", "Каталог временно недоступен",
+            "Не удалось загрузить данные Московской биржи. Попробуйте обновить страницу через несколько минут.",
+            cta_label="Обновить каталог", cta_href="/bond", title="Каталог временно недоступен | Bond AI",
+        )
+        return HTMLResponse(html, status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "60"})
     today = date.today()
     ofz = sorted((b for b in bonds if b["board"] == "TQOB"), key=lambda b: b.get("maturity") or "")
     corp = sorted((b for b in bonds if b["board"] != "TQOB"), key=lambda b: b["name"])
@@ -1375,8 +1382,7 @@ async def bonds_catalog() -> HTMLResponse:
         f"Карта доходности облигаций (ОФЗ, корпоративные, валютные) и каталог из {len(bonds)} выпусков Московской биржи: цены, доходность к погашению (YTM) по дюрации, купоны, оферты и рейтинги.",
         _BASE_URL + "/bond", jsonld, body,
     )
-    if bonds:
-        _catalog_cache = (html, now)
+    _catalog_cache = (html, now)
     return HTMLResponse(html, headers=_PUBLIC_CACHE)
 
 
