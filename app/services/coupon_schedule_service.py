@@ -25,6 +25,7 @@ import httpx
 
 from app.config import settings
 from app.services.moex_service import valid_secid
+from app.services.moex_tls import iss_verify
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ class CouponScheduleService:
         base = settings.moex_base_url.rstrip("/")
         url = f"{base}/securities/{secid}/bondization.json?iss.meta=off&limit=100"
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
+            async with httpx.AsyncClient(timeout=15, verify=iss_verify(url)) as client:
                 resp = await client.get(url)
             if resp.status_code != 200:
                 return None

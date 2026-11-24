@@ -10,6 +10,7 @@ import httpx
 from app.config import settings
 from app.models import BondSnapshot, StockSnapshot
 from app.exceptions import PriceNotFoundError, DataFetchError, RatingNotFoundError
+from app.services.moex_tls import ISS_ORIGIN, iss_verify
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +325,7 @@ class MOEXService:
         на каждый из сотен запросов обхода.
         """
         if self._http is None or self._http.is_closed:
+            limits = httpx.Limits(max_connections=160, max_keepalive_connections=160)
             self._http = httpx.AsyncClient(
                 timeout=httpx.Timeout(15.0, connect=10.0),
                 # Считать пул надо по СОЕДИНЕНИЯМ, а не по бумагам: фоновый
@@ -341,7 +343,8 @@ class MOEXService:
                 # С АПТАЙМОМ (29.08: 0, 30.08: 258, 31.08: 60224) при
                 # неизменном коде и живом MOEX — 32 параллельных запроса с
                 # сервера проходили за 1.2с без единой ошибки.
-                limits=httpx.Limits(max_connections=160, max_keepalive_connections=160),
+                limits=limits,
+                mounts={ISS_ORIGIN: httpx.AsyncHTTPTransport(verify=iss_verify(ISS_ORIGIN), limits=limits)},
                 headers={"User-Agent": self._UA},
             )
         return self._http

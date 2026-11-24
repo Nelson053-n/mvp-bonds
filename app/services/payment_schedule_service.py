@@ -7,19 +7,21 @@ import httpx
 from app.config import settings
 from app.services.accounting_service import minor, replay
 from app.services.moex_service import valid_secid
+from app.services.moex_tls import iss_verify
 
 
 async def load_payments(ticker: str) -> list[dict]:
     if not valid_secid(ticker):
         raise ValueError('Некорректный тикер')
     payments = []
-    async with httpx.AsyncClient(timeout=15) as client:
+    url = f'{settings.moex_base_url}/securities/{ticker}/bondization.json'
+    async with httpx.AsyncClient(timeout=15, verify=iss_verify(url)) as client:
         for block, date_field, kind in [('coupons', 'coupondate', 'coupon'),
                                        ('amortizations', 'amortdate', 'amortization')]:
             start = 0
             while True:
                 response = await client.get(
-                    f'{settings.moex_base_url}/securities/{ticker}/bondization.json',
+                    url,
                     params={'iss.meta': 'off', 'iss.only': f'{block},{block}.cursor',
                             'limit': 100, 'start': start})
                 response.raise_for_status()
