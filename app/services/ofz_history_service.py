@@ -7,7 +7,9 @@
 пустой список, а не ошибка.
 """
 
+import asyncio
 import logging
+import time
 import re
 from typing import Any
 
@@ -230,6 +232,39 @@ _DESC_INT = {
 }
 
 
+METADATA_TTL = 12 * 3600
+_FETCH_TIMEOUT = 25
+_meta_cache: dict = {}
+_meta_locks: dict = {}
+
+
+async def cached_metadata(what: str, secid: str, fn) -> tuple[Any, float]:
+    key = (what, secid)
+    hit = _meta_cache.get(key)
+    if hit and time.time() - hit[1] < METADATA_TTL:
+        return hit
+    lock = _meta_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        hit = _meta_cache.get(key)
+        if hit and time.time() - hit[1] < METADATA_TTL:
+            return hit
+        try:
+            val = await asyncio.wait_for(fn(secid), timeout=_FETCH_TIMEOUT)
+        except Exception as exc:
+            logger.warning("MOEX metadata: %s %s failed: %s", what, secid, exc or type(exc).__name__)
+            return hit if hit else (None, 0.0)
+        _meta_cache[key] = (val, time.time())
+        return _meta_cache[key]
+
+
+async def fetch_issuer(secid: str) -> str | None:
+    _check_secid(secid)
+    url = (f"{settings.moex_base_url}/securities.json?q={secid}&iss.meta=off"
+           "&iss.only=securities&securities.columns=secid,emitent_title")
+    data = await moex_service._fetch(url)
+    return next((r.get("emitent_title") for r in _rows(data.get("securities")) if r.get("secid") == secid), None)
+
+
 async def fetch_description(secid: str) -> dict:
     """Разбор description.json в плоский dict (ключи строчные, нет → None).
 
@@ -259,11 +294,30 @@ async def fetch_bondization(secid: str) -> dict:
     ноль означал бы «купон известен и равен нулю».
     """
     _check_secid(secid)
-    url = (
-        f"{settings.moex_base_url}/securities/{secid}/bondization.json"
-        "?iss.meta=off&iss.only=coupons,amortizations&limit=100"
-    )
+    url = f"{settings.moex_base_url}/securities/{secid}/bondization.json?iss.meta=off&limit=100"
     data = await moex_service._fetch(url)
+    tables = {}
+    complete = True
+    for name in ("coupons", "amortizations", "offers"):
+        rows = _rows(data.get(name))
+        tables[name] = rows
+        cursor = _rows(data.get(f"{name}.cursor"))
+        total = _int(cursor[0].get("TOTAL")) if cursor else None
+        complete = complete and name in data
+        page_size = len(rows)
+        while (len(rows) < total if total is not None else page_size >= 100):
+            page = await moex_service._fetch(f"{url}&iss.only={name},{name}.cursor&start={len(rows)}")
+            index = _rows(page.get(f"{name}.cursor"))
+            extra = _rows(page.get(name))
+            if not extra and total is None and name in page:
+                break
+            if (not extra or (index and _int(index[0].get("INDEX")) != len(rows))
+                    or (rows and extra[0] == rows[-page_size])):
+                logger.warning("bondization %s %s: получено %d из %s", secid, name, len(rows), total)
+                complete = False
+                break
+            rows.extend(extra)
+            page_size = len(extra)
     coupons = [
         {
             "date": r.get("coupondate"),
@@ -272,8 +326,9 @@ async def fetch_bondization(secid: str) -> dict:
             "value": _num(r.get("value")),
             "valueprc": _num(r.get("valueprc")),
             "facevalue": _num(r.get("facevalue")),
+            "faceunit": r.get("faceunit"),
         }
-        for r in _rows(data.get("coupons"))
+        for r in tables["coupons"]
     ]
     amortizations = [
         {
@@ -282,10 +337,7 @@ async def fetch_bondization(secid: str) -> dict:
             "valueprc": _num(r.get("valueprc")),
             "kind": r.get("data_source"),
         }
-        for r in _rows(data.get("amortizations"))
+        for r in tables["amortizations"]
     ]
-    for name, got in (("coupons", coupons), ("amortizations", amortizations)):
-        total = _rows(data.get(f"{name}.cursor"))
-        if total and (_int(total[0].get("TOTAL")) or 0) > len(got):
-            logger.warning("bondization %s %s: получено %d из %s", secid, name, len(got), total[0].get("TOTAL"))
-    return {"coupons": coupons, "amortizations": amortizations}
+    return {"coupons": coupons, "amortizations": amortizations, "complete": complete,
+            "offers": [r.get("offerdate") or r.get("offerdatestart") for r in tables["offers"]]}

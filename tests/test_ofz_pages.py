@@ -95,7 +95,7 @@ def _seed_db():
 @pytest.fixture(autouse=True)
 def env(monkeypatch):
     _seed_db()
-    for d in (ofz_pages._ofz_page_cache, ofz_pages._ofz_locks, ofz_pages._meta_cache, ofz_pages._meta_locks):
+    for d in (ofz_pages._ofz_page_cache, ofz_pages._ofz_locks, ofz_pages.ohs._meta_cache, ofz_pages.ohs._meta_locks):
         d.clear()
     bond_pages._page_cache.clear()
     bond_pages._notfound_cache.clear()

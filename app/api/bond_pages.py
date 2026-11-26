@@ -8,13 +8,14 @@ so crawler traffic never hammers MOEX/SmartLab.
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from datetime import date
 from html import escape as e
 
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.exceptions import MOEXError
 from app.models import BondSnapshot
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["public-bonds"])
 
-_BASE_URL = "https://bondai.ru"
+_BASE_URL = "https://test.bondai.ru" if os.getenv("MVP_TEST_MODE_ROLE") == "sandbox" else "https://bondai.ru"
 _OG_IMAGE = "https://bondai.ru/og-image.png"
 _SECID_RE = re.compile(r"^[A-Z0-9-]{4,24}$")
 
@@ -328,7 +329,7 @@ def _register_href(secid: str) -> str:
 
 def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: list[dict],
                 body: str, og_type: str = "website",
-                register_href: str = "/app?auth=register") -> str:
+                register_href: str = "/app?auth=register", alternate: str = "") -> str:
     # <-escape "<" so data can never break out of the <script> block (XSS via JSON-LD)
     jsonld = "\n".join(
         '<script type="application/ld+json">'
@@ -336,6 +337,7 @@ def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: lis
         + "</script>"
         for b in jsonld_blocks
     )
+    alternate_link = f'<link rel="alternate" type="application/json" href="{e(alternate)}">' if alternate else ""
     return f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -346,6 +348,7 @@ def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: lis
 <meta name="description" content="{e(description)}">
 <meta name="robots" content="index, follow">
 <link rel="canonical" href="{e(canonical)}">
+{alternate_link}
 <meta property="og:type" content="{og_type}">
 <meta property="og:url" content="{e(canonical)}">
 <meta property="og:title" content="{e(title)}">
@@ -423,9 +426,12 @@ def _bond_kind(secid: str, board: str | None) -> str:
 
 
 def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
-                      ofz_num: str | None = None) -> str:
+                      ofz_num: str | None = None, issue: dict | None = None) -> str:
     secid = s.ticker
     url = f"{_BASE_URL}/bond/{secid}"
+    issue = issue or {}
+    isin = issue.get("isin")
+    identifiers = ", ".join(dict.fromkeys(filter(None, (secid, isin))))
     kind = _bond_kind(secid, board)
     ccy = _CCY_SIGN.get(s.face_unit, s.face_unit)
     today = date.today()
@@ -440,6 +446,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
         if s.coupon_rate and s.clean_price_percent else None
     )
     ytm = s.market_yield
+    rating_label = "Оценка по уровню листинга" if s.rating_source == "listlevel" else "Кредитный рейтинг"
     # YTM > 100% with a near put date is yield-to-offer, not YTM — explain it.
     near_offer = None
     if ytm and ytm > 100:
@@ -453,7 +460,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     desc_bits = [f"«{s.name}» — {kind}, торгуется на Московской бирже под тикером {secid}."]
     desc_bits.append(f"Текущая цена — {_fmt_money(s.clean_price_percent)}% от номинала"
                      + (f" ({_fmt_money(price_rub)} ₽)" if price_rub else "") + ".")
-    if ytm and not near_offer:
+    if ytm is not None and not near_offer:
         desc_bits.append(f"Доходность к погашению (YTM) — {_fmt_money(ytm)}% годовых.")
     if s.coupon and s.coupon_rate:
         freq = _freq_text(s.coupon_period)
@@ -470,15 +477,15 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     description = " ".join(desc_bits)
 
     meta_desc = (
-        f"{s.name} ({secid}): цена {_fmt_money(s.clean_price_percent)}%"
-        + (f", доходность {_fmt_money(ytm)}%" if ytm and not near_offer else "")
+        f"{s.name} ({identifiers}): цена {_fmt_money(s.clean_price_percent)}%"
+        + (f", доходность {_fmt_money(ytm)}%" if ytm is not None and not near_offer else "")
         + (f", купон {_fmt_money(s.coupon_rate)}%" if s.coupon_rate else "")
         + (f", погашение {_fmt_date(s.maturity_date)}" if s.maturity_date else "")
         + ". Купоны, оферта, рейтинг и параметры облигации — данные MOEX."
     )
     title = (
-        f"{s.name} ({secid}) — цена, доходность"
-        + (f" {_fmt_money(ytm)}%" if ytm and not near_offer else "")
+        f"{s.name} ({identifiers}) — цена, доходность"
+        + (f" {_fmt_money(ytm)}%" if ytm is not None and not near_offer else "")
         + ", купоны и погашение | Bond AI"
     )
 
@@ -490,7 +497,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
         day_html = f'<div class="kpi-sub"><span class="kpi-value {cls}" style="font-size:12px">{"+" if day_delta > 0 else ""}{_fmt_money(day_delta)} п.п. за день</span></div>'
     kpis.append(f'<div class="kpi"><div class="kpi-label">Цена</div><div class="kpi-value">{_fmt_money(s.clean_price_percent)}%</div>'
                 + (f'<div class="kpi-sub">{_fmt_money(price_rub)} ₽</div>' if price_rub else "") + day_html + "</div>")
-    if ytm:
+    if ytm is not None:
         ytm_label = "Доходность к оферте" if near_offer else "Доходность (YTM)"
         kpis.append(f'<div class="kpi"><div class="kpi-label">{ytm_label}</div><div class="kpi-value green">{_fmt_money(ytm)}%</div></div>')
     if s.coupon_rate:
@@ -499,12 +506,16 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     if cur_yield:
         kpis.append(f'<div class="kpi"><div class="kpi-label">Текущая доходность</div><div class="kpi-value">{_fmt_money(cur_yield)}%</div></div>')
     if s.company_rating:
-        kpis.append(f'<div class="kpi"><div class="kpi-label">Кредитный рейтинг</div><div class="kpi-value">{e(s.company_rating)}</div></div>')
+        kpis.append(f'<div class="kpi"><div class="kpi-label">{rating_label}</div><div class="kpi-value">{e(s.company_rating)}</div></div>')
     if s.aci is not None:
         kpis.append(f'<div class="kpi"><div class="kpi-label">НКД</div><div class="kpi-value">{_fmt_money(s.aci)} ₽</div></div>')
 
     # ── Params table ──
-    rows: list[tuple[str, str]] = [("Тикер (ISIN/SECID)", secid), ("Тип", kind.capitalize())]
+    rows: list[tuple[str, str]] = [("Биржевой код (SECID)", secid), ("Тип", kind.capitalize())]
+    if isin:
+        rows.append(("ISIN", isin))
+    if issue.get("bond_type"):
+        rows.append(("Тип выпуска по данным биржи", issue["bond_type"]))
     if s.nominal:
         nom = f"{_fmt_money(s.nominal)} ₽"
         if s.face_unit not in ("SUR", "RUB"):
@@ -531,7 +542,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     if price_rub and s.aci is not None:
         rows.append(("Полная цена (с НКД)", f"{_fmt_money(price_rub + s.aci)} ₽"))
     if s.company_rating:
-        rows.append(("Кредитный рейтинг", s.company_rating))
+        rows.append((rating_label, s.company_rating))
     rows.append(("Доступна неквалифицированным инвесторам", "Нет, только для квалов" if s.is_qual else "Да"))
     params_html = "".join(f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in rows)
 
@@ -549,7 +560,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
 
     # ── FAQ (visible + JSON-LD share the same content) ──
     faq: list[tuple[str, str]] = []
-    if ytm:
+    if ytm is not None:
         a = (f"Доходность к оферте {_fmt_date(near_offer)} составляет {_fmt_money(ytm)}% годовых."
              if near_offer else
              f"Доходность к погашению (YTM) составляет {_fmt_money(ytm)}% годовых при цене {_fmt_money(s.clean_price_percent)}% от номинала.")
@@ -579,7 +590,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
         cards = []
         for b in related:
             meta = []
-            if b.get("market_yield"):
+            if b.get("market_yield") is not None:
                 meta.append(f"<b>{_fmt_money(b['market_yield'])}%</b>")
             if b.get("maturity"):
                 meta.append(f"до {e(str(b['maturity'])[:4])}")
@@ -605,7 +616,9 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
             "@context": "https://schema.org",
             "@type": "FinancialProduct",
             "name": s.name,
-            "alternateName": secid,
+            "alternateName": issue.get("full_name") or secid,
+            "identifier": [{"@type": "PropertyValue", "propertyID": key, "value": value}
+                           for key, value in (("SECID", secid), ("ISIN", isin)) if value],
             "category": "Облигация",
             "url": url,
             "description": description,
@@ -629,7 +642,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     body = f"""
 <nav class="crumbs"><a href="/">Главная</a> / <a href="/bond">Облигации</a> / {e(secid)}</nav>
 <h1>{e(s.name)} ({e(secid)}): цена, доходность и купоны</h1>
-<p class="sub">{e(kind.capitalize())} · данные Московской биржи на {e(_fmt_date(today) or "")}</p>
+<p class="sub">{e(kind.capitalize())} · Московская биржа · карточка сформирована {e(_fmt_date(today) or "")}</p>
 <div class="kpis">{"".join(kpis)}</div>
 {ofz_link}
 {notes}
@@ -637,6 +650,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
 <p>{e(description)}</p>
 <h2>Параметры облигации</h2>
 <table class="params">{params_html}</table>
+<p><a href="/calc/nkd?bond={e(secid)}">Рассчитать НКД и стоимость покупки {e(s.name)}</a></p>
 {f'<h2>Вопросы и ответы</h2>{faq_html}' if faq_html else ''}
 <div class="cta-box">
   <h2>Следите за {e(s.name)} в своём портфеле</h2>
@@ -647,7 +661,7 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
 {related_html}
 """
     return _page_shell(title, meta_desc, url, jsonld, body, og_type="article",
-                       register_href=_register_href(secid))
+                       register_href=_register_href(secid), alternate=f"/api/public/v1/bonds/{secid}")
 
 
 async def _ofz_review_number(secid: str) -> str | None:
@@ -684,7 +698,7 @@ async def _build_bond_page(secid: str) -> str | None:
     pool = [b for b in all_bonds if b["ticker"] != secid and (board is None or b["board"] == board)]
     related = sorted(pool, key=lambda b: abs((b.get("market_yield") or 0) - my_yield))[:8]
 
-    html = _render_bond_page(snapshot, board, related, await _ofz_review_number(secid))
+    html = _render_bond_page(snapshot, board, related, await _ofz_review_number(secid), me)
     _cache_put(secid, html)
     return html
 
@@ -703,6 +717,10 @@ async def bond_page(secid: str) -> HTMLResponse:
     nf = _notfound_cache.get(secid)
     if nf and now - nf < _NOTFOUND_TTL:
         return _render_404()
+    if len(secid) == 12:
+        for row in await _catalog_bonds():
+            if row.get("isin") == secid and row["ticker"] != secid:
+                return RedirectResponse(f"/bond/{row['ticker']}", status_code=308, headers=_PUBLIC_CACHE)
 
     # Один рендер на бумагу: без этого 31 бот на одну страницу давал 31
     # параллельный поход в SmartLab, и все они ждали общую очередь 4 зап/с.
@@ -1253,7 +1271,7 @@ async def bonds_catalog() -> HTMLResponse:
         rows_html.append(
             f'<tr data-board="{e(b["board"])}" data-yield="{my if my is not None else ""}"'
             f' data-years="{years_key}" data-rb="{rb}"'
-            f' data-search="{e((b["name"] + " " + b["ticker"]).lower())}">'
+            f' data-search="{e(" ".join(filter(None, (b["name"], b["ticker"], b.get("isin"), b.get("full_name")))).lower())}">'
             f'<td class="idx num" data-v="{i}">{i}</td>'
             f'<td class="nm" data-v="{e(b["name"])}" title="{e(b["name"])}">'
             f'<a href="/bond/{e(b["ticker"])}">{e(b["name"])}</a></td>'
@@ -1262,7 +1280,7 @@ async def bonds_catalog() -> HTMLResponse:
             f'<td class="num y" data-v="{my if my is not None else ""}">{_fmt_money(my) or "—"}</td>'
             f'<td class="num" data-v="{b.get("coupon_percent") or ""}">{_fmt_money(b.get("coupon_percent")) or "—"}</td>'
             f'<td class="num" data-v="{b.get("coupon_frequency") or ""}">{b.get("coupon_frequency") or "—"}</td>'
-            f'<td class="num" data-v="{b["price"]}">{_fmt_money(b["price"])}</td>'
+            f'<td class="num" title="Цена закрытия {e(b.get("previous_trade_date") or "")}" data-v="{b["price"]}">{_fmt_money(b["price"])}</td>'
             f'<td class="num risk" data-v="{risk_key}">{risk_disp}</td>'
             f'<td data-v="{e(rating or "")}">{rating_html}</td>'
             f'<td class="num" data-v="{mat_key}">{mat_disp}</td>'
@@ -1271,12 +1289,13 @@ async def bonds_catalog() -> HTMLResponse:
         )
     map_json = json.dumps(map_points, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
 
-    today_str = _fmt_date(today)
+    dates = [b["fetched_at"][:10] for b in bonds if b.get("fetched_at")]
+    date_label = f" · каталог обновлён {_dmy(max(dates))[0]}" if dates else ""
     body = f"""{_CATALOG_CSS}
 <script>document.body.classList.add('catalog');</script>
 <nav class="crumbs"><a href="/">Главная</a> / Облигации</nav>
 <h1>Облигации Московской биржи: цены, доходность и карта доходности</h1>
-<p class="sub">{len(bonds)} торгуемых выпусков · ОФЗ, корпоративные и валютные облигации · данные MOEX на {e(today_str or "")} · <a href="/ofz">Разборы ОФЗ с графиками и сценариями</a></p>
+<p class="sub">{len(bonds)} торгуемых выпусков · цены закрытия Мосбиржи{date_label} · <a href="/ofz">Разборы ОФЗ с графиками и сценариями</a></p>
 <section class="ymap-box">
   <div class="ymap-head">
     <h2>Карта доходности облигаций</h2>
@@ -1325,7 +1344,7 @@ async def bonds_catalog() -> HTMLResponse:
     <button class="chip" data-board="TQOB">ОФЗ</button>
     <button class="chip" data-board="TQCB">Корпоративные</button>
   </div>
-  <input class="cat-search" id="cat-search" type="search" placeholder="Поиск по названию или тикеру…">
+  <input class="cat-search" id="cat-search" type="search" placeholder="Название, тикер или ISIN…">
   <div class="yield-box">Доходность, %:
     <input id="y-min" type="number" placeholder="от" step="any">
     <input id="y-max" type="number" placeholder="до" step="any">
@@ -1380,7 +1399,7 @@ async def bonds_catalog() -> HTMLResponse:
     html = _page_shell(
         "Облигации MOEX: каталог и карта доходности | Bond AI",
         f"Карта доходности облигаций (ОФЗ, корпоративные, валютные) и каталог из {len(bonds)} выпусков Московской биржи: цены, доходность к погашению (YTM) по дюрации, купоны, оферты и рейтинги.",
-        _BASE_URL + "/bond", jsonld, body,
+        _BASE_URL + "/bond", jsonld, body, alternate="/api/public/v1/bonds",
     )
     _catalog_cache = (html, now)
     return HTMLResponse(html, headers=_PUBLIC_CACHE)

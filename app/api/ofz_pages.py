@@ -52,13 +52,9 @@ _SECID_LONG_RE = re.compile(r"^SU\d{5}RMFS\d$")
 _PAGE_TTL = 3600           # страница собрана целиком
 _DEGRADED_TTL = 300        # без description/bondization: пересобрать скоро
 _STALE_TTL = 24 * 3600     # сколько отдавать протухшую копию, пока её обновляет сосед
-_META_TTL = 12 * 3600      # description / bondization
-_FETCH_TIMEOUT = 25        # сек; nginx отрезает на 60
 
 _ofz_page_cache: dict = {}   # key -> (html, stored_at, ttl)
 _ofz_locks: dict = {}
-_meta_cache: dict = {}       # (what, secid) -> (value, stored_at)
-_meta_locks: dict = {}
 
 _KIND_LABEL = {"fixed": "ОФЗ-ПД", "float": "ОФЗ-ПК", "linker": "ОФЗ-ИН", "amort": "ОФЗ-АД"}
 _KIND_NOTE = {
@@ -136,27 +132,6 @@ async def _selection() -> list:
         logger.warning("ofz_pages: selection unavailable: %s", exc)
         return []
     return [s for s in (sel or []) if s.get("number") and s.get("secid")]
-
-
-# ── description / bondization: кэш 12 ч + single-flight ─────────────────────
-
-async def _cached_fetch(what: str, secid: str, fn):
-    key = (what, secid)
-    hit = _meta_cache.get(key)
-    if hit and time.time() - hit[1] < _META_TTL:
-        return hit[0]
-    lock = _meta_locks.setdefault(key, asyncio.Lock())
-    async with lock:
-        hit = _meta_cache.get(key)
-        if hit and time.time() - hit[1] < _META_TTL:
-            return hit[0]
-        try:
-            val = await asyncio.wait_for(fn(secid), timeout=_FETCH_TIMEOUT)
-        except Exception as exc:
-            logger.warning("ofz_pages: %s %s failed: %s", what, secid, exc or type(exc).__name__)
-            return hit[0] if hit else None
-        _meta_cache[key] = (val, time.time())
-        return val
 
 
 # ── Данные из SQLite ─────────────────────────────────────────────────────────
@@ -671,9 +646,9 @@ async def _build_page(sec: dict, sel: list):
         return None
     for r in db["board"]:
         r["number"] = numbers[r["secid"]]
-    desc, bond = await asyncio.gather(
-        _cached_fetch("description", sec["secid"], ohs.fetch_description),
-        _cached_fetch("bondization", sec["secid"], ohs.fetch_bondization),
+    (desc, _), (bond, _) = await asyncio.gather(
+        ohs.cached_metadata("description", sec["secid"], ohs.fetch_description),
+        ohs.cached_metadata("bondization", sec["secid"], ohs.fetch_bondization),
     )
     c = _compute(sec, db, desc, bond, sel)
     ttl = _PAGE_TTL if (desc is not None and bond is not None) else _DEGRADED_TTL

@@ -829,8 +829,12 @@ class MOEXService:
         buyback_date = self._parse_date(sec_row.get("BUYBACKDATE"))
         offer_date = self._parse_date(sec_row.get("OFFERDATE"))
         next_coupon_date = self._parse_date(sec_row.get("NEXTCOUPON"))
-        aci = md_row.get("ACCINT") or sec_row.get("ACCRUEDINT")
-        market_yield = md_row.get("YIELD") or sec_row.get("YIELDATPREVWAPRICE")
+        aci = md_row.get("ACCINT")
+        if aci is None:
+            aci = sec_row.get("ACCRUEDINT")
+        market_yield = md_row.get("YIELD")
+        if market_yield is None:
+            market_yield = sec_row.get("YIELDATPREVWAPRICE")
         if rating_optional and f"smartlab:{secid}" not in self._credit_rating_cache:
             # Холодный кэш: сетевой поход отдаём фоновой задаче, страницу не держим.
             company_rating = None

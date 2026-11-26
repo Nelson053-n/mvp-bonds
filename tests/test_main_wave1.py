@@ -87,6 +87,6 @@ def test_llms_txt_facts():
     from fastapi.testclient import TestClient
     from app.services.cache_service import cache_service
     text = TestClient(main_mod.app).get("/llms.txt").text
-    assert "1500+" in text and "1200+" not in text
-    assert "каждые 5 минут" in text and "15 минут" not in text
+    assert "/api/public/v1/bonds" in text and "Время получения" in text
+    assert "каждые 5 минут" not in text
     assert cache_service.refresh_interval == 300

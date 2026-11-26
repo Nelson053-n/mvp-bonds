@@ -1,13 +1,17 @@
 """Public SEO calculator pages: /calc (index), /calc/nkd, /calc/ytm.
 
-Fully static, client-side vanilla-JS calculators wrapped in the shared public
-page shell from bond_pages. Rendered once per process and served with public
-Cache-Control — zero per-request work.
+Manual examples run in the browser. Calculations for a specific issue use the
+same dated cash flows as the public API and render without JavaScript.
 """
-from fastapi import APIRouter
+from datetime import date
+from decimal import Decimal
+from html import escape
+
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 
 from app.api.bond_pages import _BASE_URL, _page_shell
+from app.api.public_bonds import CleanPrice, IssueCode, Quantity, quote
 
 router = APIRouter(tags=["public-calculators"])
 
@@ -224,12 +228,13 @@ document.addEventListener('DOMContentLoaded',function(){
 </script>"""
 
 
-def _render_nkd() -> str:
+def _render_nkd(purchase_form: str = "") -> str:
     url = _BASE_URL + "/calc/nkd"
     body = f"""{_CALC_CSS}
 <nav class="crumbs"><a href="/">Главная</a> / <a href="/calc">Калькуляторы</a> / НКД</nav>
 <h1>Калькулятор НКД — накопленный купонный доход</h1>
 <p class="sub">Посчитайте, сколько вы доплатите при покупке облигации (или получите при продаже)</p>
+{purchase_form}
 
 <div class="calc-card">
   <h2>По ставке купона</h2>
@@ -355,12 +360,13 @@ document.addEventListener('DOMContentLoaded',function(){
 </script>"""
 
 
-def _render_ytm() -> str:
+def _render_ytm(purchase_form: str = "") -> str:
     url = _BASE_URL + "/calc/ytm"
     body = f"""{_CALC_CSS}
 <nav class="crumbs"><a href="/">Главная</a> / <a href="/calc">Калькуляторы</a> / Доходность (YTM)</nav>
 <h1>Калькулятор доходности облигаций к погашению (YTM)</h1>
 <p class="sub">Эффективная, простая и текущая доходность по цене покупки</p>
+{purchase_form}
 
 <div class="calc-card">
   <h2>Параметры облигации</h2>
@@ -457,11 +463,53 @@ async def calc_index() -> HTMLResponse:
     return _page("index", _render_calc_index)
 
 
+async def _issue_calculator(render, bond, settlement, clean_price_pct, quantity):
+    result = ""
+    status = 200
+    if bond and settlement and clean_price_pct is not None:
+        try:
+            data = await quote(bond, settlement, clean_price_pct, quantity)
+        except HTTPException as exc:
+            status = exc.status_code
+            result = f'<p role="alert">{escape(exc.detail)}</p>'
+        else:
+            unit = "₽" if data["currency"] == "RUB" else escape(data["currency"])
+            def formatted(key):
+                return f"{Decimal(data[key]):,.2f}".replace(",", " ").replace(".", ",")
+            ytm = formatted("ytm_pct") + "% годовых" if data["ytm_pct"] is not None else "Недостаточно данных для расчёта"
+            freshness = " · сохранённый график" if data["stale"] else ""
+            result = f"""<div class="calc-result">
+  <div>{escape(data['name'])} · {escape(data['isin'] or data['secid'])}</div>
+  <div class="row"><span>Полная стоимость покупки</span></div>
+  <output id="purchase-total" class="big">{formatted("purchase_total")} {unit}</output>
+  <div class="row"><span>Чистая стоимость за {quantity} шт.</span><b>{formatted("clean_total")} {unit}</b></div>
+  <div class="row"><span>НКД на одну бумагу</span><b>{formatted("accrued_per_bond")} {unit}</b></div>
+  <div class="row"><span>НКД за {quantity} шт.</span><b>{formatted("accrued_total")} {unit}</b></div>
+  <div class="row"><span>Купонный период</span><b>{data['days_elapsed']} из {data['period_days']} дней</b></div>
+  <div class="row"><span>Доходность к погашению</span><b>{ytm}</b></div>
+  <p>Без комиссий и налогов. НКД округлён на одну бумагу.</p>
+  <a href="{escape(data['page'])}">Карточка выпуска</a> · <a href="{escape(data['source'])}">График Мосбиржи</a>
+  <small> · получен {escape(data['fetched_at'][:10])}{freshness}</small></div>"""
+    form = f"""<form class="calc-card" method="get">
+  <h2>Покупка конкретного выпуска</h2>
+  <div class="calc-grid">
+    <div class="field"><label for="issue-code">ISIN или биржевой код</label><input id="issue-code" name="bond" value="{escape(bond or '')}" maxlength="32" required></div>
+    <div class="field"><label for="issue-date">Дата расчёта</label><input id="issue-date" name="settlement" type="date" value="{settlement or date.today()}" required></div>
+    <div class="field"><label for="issue-price">Чистая цена, % номинала</label><input id="issue-price" name="clean_price_pct" type="number" min="0.000001" max="100000" step="any" value="{clean_price_pct if clean_price_pct is not None else ''}" required></div>
+    <div class="field"><label for="issue-quantity">Количество, шт.</label><input id="issue-quantity" name="quantity" type="number" min="1" max="1000000" step="1" value="{quantity}" required></div>
+  </div><p><button type="submit" class="btn btn-primary">Рассчитать покупку</button></p>
+  {result}</form>"""
+    return HTMLResponse(render(form), status_code=status,
+                        headers=_CACHE_HEADERS if not bond else {"Cache-Control":"no-store"})
+
+
 @router.api_route("/calc/nkd", response_class=HTMLResponse, methods=["GET", "HEAD"])
-async def calc_nkd() -> HTMLResponse:
-    return _page("nkd", _render_nkd)
+async def calc_nkd(bond: IssueCode = None, settlement: date = None, clean_price_pct: CleanPrice = None,
+                   quantity: Quantity = 1) -> HTMLResponse:
+    return await _issue_calculator(_render_nkd, bond, settlement, clean_price_pct, quantity)
 
 
 @router.api_route("/calc/ytm", response_class=HTMLResponse, methods=["GET", "HEAD"])
-async def calc_ytm() -> HTMLResponse:
-    return _page("ytm", _render_ytm)
+async def calc_ytm(bond: IssueCode = None, settlement: date = None, clean_price_pct: CleanPrice = None,
+                   quantity: Quantity = 1) -> HTMLResponse:
+    return await _issue_calculator(_render_ytm, bond, settlement, clean_price_pct, quantity)

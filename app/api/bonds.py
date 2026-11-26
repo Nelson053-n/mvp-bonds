@@ -2,7 +2,7 @@ import asyncio
 import logging
 import random
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -126,8 +126,8 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
         f"{settings.moex_base_url}/engines/stock/markets/bonds"
         f"/boards/{board}/securities.json"
         f"?iss.meta=off&iss.only=securities,marketdata"
-        f"&securities.columns=SECID,SHORTNAME,PREVLEGALCLOSEPRICE,"
-        f"COUPONPERCENT,COUPONPERIOD,FACEVALUE,FACEUNIT,MATDATE,OFFERDATE,LOTSIZE,LISTLEVEL"
+        f"&securities.columns=SECID,ISIN,SECNAME,SHORTNAME,PREVLEGALCLOSEPRICE,PREVDATE,"
+        f"COUPONPERCENT,COUPONPERIOD,NEXTCOUPON,FACEVALUE,FACEUNIT,MATDATE,OFFERDATE,LOTSIZE,LISTLEVEL,BONDTYPE,BONDSUBTYPE"
         f"&marketdata.columns=SECID,YIELD,VALTODAY"
         f"&limit=1000"
     )
@@ -154,6 +154,7 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
 
     results: list[dict[str, Any]] = []
 
+    fetched_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for row in sec_rows:
         bond = dict(zip(sec_cols, row))
         secid = bond.get("SECID")
@@ -172,7 +173,7 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
         # feed — keep them so manual search can find them; the real coupon is
         # resolved per-bond when added to a portfolio. Only the beginner-picks
         # /suggest flow needs a positive coupon and filters them out itself.
-        coupon_val = float(coupon) if coupon else 0.0
+        coupon_val = float(coupon) if coupon is not None else None
 
         # NOTE: short-maturity / near-offer bonds are intentionally KEPT in the
         # cache so manual search (/bonds/search) and the bot can find them. The
@@ -191,7 +192,15 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
 
         results.append({
             "ticker": secid,
+            "isin": bond.get("ISIN"),
+            "full_name": bond.get("SECNAME"),
             "name": bond.get("SHORTNAME", secid),
+            "bond_type": bond.get("BONDTYPE"),
+            "bond_subtype": bond.get("BONDSUBTYPE"),
+            "next_coupon": bond.get("NEXTCOUPON"),
+            "native_face_value": bond.get("FACEVALUE"),
+            "previous_trade_date": bond.get("PREVDATE"),
+            "fetched_at": fetched_at,
             "price": float(price),
             "coupon_percent": coupon_val,
             "face_value": float(face),
@@ -201,7 +210,7 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
             "offer_date": bond.get("OFFERDATE") or None,
             "coupon_period": period_int,
             "coupon_frequency": _coupon_frequency(period_int),
-            "market_yield": float(market_yield) if market_yield else coupon_val,
+            "market_yield": float(market_yield) if market_yield is not None else None,
             "board": board,
             "listlevel": int(listlevel) if listlevel else None,
             "rating": pre_rating,
@@ -247,11 +256,11 @@ async def _get_bonds_cached() -> list[dict[str, Any]]:
             return _bonds_cache
 
         bonds = await _fetch_all_bonds()
-        if bonds:
-            _bonds_cache = bonds
-            _bonds_cache_ts = time.time()
-        elif _bonds_cache is not None:
-            return _bonds_cache  # stale cache on error
+        boards = {b["board"] for b in bonds}
+        _bonds_cache = bonds + [b for b in (_bonds_cache or []) if b["board"] not in boards]
+        _bonds_cache_ts = time.time()
+        if boards != {"TQOB", "TQCB"}:
+            _bonds_cache_ts -= BONDS_CACHE_TTL - 60
     return _bonds_cache or []
 
 
@@ -286,6 +295,11 @@ def _rating_below_floor(rating: str | None) -> bool:
     return score > _MIN_ALLOWED_SCORE
 
 
+def matches_issue(bond: dict, query: str) -> bool:
+    needle = query.strip().casefold()
+    return any(needle in (bond.get(key) or "").casefold() for key in ("ticker", "isin", "name", "full_name"))
+
+
 @router.get("/search")
 async def search_bonds(
     q: str = Query(..., min_length=1, max_length=64),
@@ -294,14 +308,12 @@ async def search_bonds(
 ) -> list[dict]:
     """Full-text search by ticker or name across cached bond list."""
     all_bonds = await _get_bonds_cached()
-    q_upper = q.strip().upper()
     results: list[dict] = []
     for b in all_bonds:
-        ticker = (b.get("ticker") or "").upper()
-        name   = (b.get("name")   or "").upper()
-        if q_upper in ticker or q_upper in name:
+        if matches_issue(b, q):
             results.append({
                 "ticker":        b["ticker"],
+                "isin":          b.get("isin"),
                 "name":          b["name"],
                 "coupon_percent": b["coupon_percent"],
                 "maturity":      b.get("maturity"),
@@ -355,11 +367,12 @@ async def suggest_portfolio(
     # Step 2: yield proximity filter [target-5, target+8]
     y_min = max(0.0, yield_target - 5)
     y_max = yield_target + 8
+    pool = [b for b in pool if (b["coupon_percent"] or 0) > 0]
     filtered = [b for b in pool if y_min <= b["coupon_percent"] <= y_max]
     if len(filtered) < 5:
         # widen if too few candidates, but never auto-pick a bond whose coupon is
         # unknown (0 — e.g. a floater pulled in only for manual search)
-        filtered = [b for b in pool if b["coupon_percent"] > 0]
+        filtered = pool
 
     # Step 3: sort by proximity to target yield, take top-50 for rating fetch
     filtered.sort(key=lambda b: abs(b["coupon_percent"] - yield_target))
@@ -486,7 +499,7 @@ async def suggest_portfolio(
             "purchase_price": chosen["purchase_price"],
             "maturity": bond["maturity"],
             "offer_date": bond.get("offer_date"),
-            "market_yield": round(bond.get("market_yield") or bond["coupon_percent"], 2),
+            "market_yield": round(bond["market_yield"], 2) if bond.get("market_yield") is not None else None,
         }
         selected.append(item)
         total_cost += cost

@@ -22,7 +22,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
 from app.api.accounting import router as accounting_router
-from app.api.bond_pages import error_page_html, router as bond_pages_router
+from app.api.bond_pages import _BASE_URL as PUBLIC_SITE, error_page_html, router as bond_pages_router
+from app.api.public_bonds import router as public_bonds_router
 from app.api.bonds import router as bonds_router
 from app.api.calculators import router as calculators_router
 from app.api.legal_pages import router as legal_pages_router
@@ -760,6 +761,7 @@ app.include_router(auth_router)
 app.include_router(accounting_router)
 app.include_router(bond_pages_router)
 app.include_router(bonds_router)
+app.include_router(public_bonds_router)
 app.include_router(calculators_router)
 app.include_router(legal_pages_router)
 app.include_router(uchebnik_router)
@@ -793,33 +795,20 @@ app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
 async def robots_txt():
     content = (
         "User-agent: GPTBot\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: OAI-SearchBot\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: ChatGPT-User\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: ClaudeBot\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: PerplexityBot\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: Google-Extended\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: Applebot-Extended\n"
-        "Allow: /\n"
-        "\n"
         "User-agent: *\n"
-        "Allow: /\n"
         "Disallow: /app\n"
         "Disallow: /share/\n"
         "Disallow: /auth/\n"
         "Disallow: /portfolios/\n"
         "Disallow: /admin/\n"
+        "Disallow: /support/\n"
+        "Disallow: /billing/\n"
         "Disallow: /settings/\n"
         "Disallow: /bonds/\n"
         "Disallow: /tbank/\n"
@@ -830,7 +819,7 @@ async def robots_txt():
         "Sitemap: https://bondai.ru/sitemap-bonds.xml\n"
         + _ofz_pages.ROBOTS_SITEMAP_LINE
     )
-    return Response(content, media_type="text/plain")
+    return Response(content.replace("https://bondai.ru", PUBLIC_SITE), media_type="text/plain")
 
 
 @app.get("/sitemap.xml")
@@ -915,7 +904,7 @@ async def sitemap_xml():
         "  </url>\n"
         "</urlset>\n"
     )
-    return Response(content, media_type="application/xml")
+    return Response(content.replace("https://bondai.ru", PUBLIC_SITE), media_type="application/xml")
 
 
 @app.get("/llms.txt")
@@ -923,13 +912,17 @@ async def llms_txt():
     content = (
         "# Bond AI\n"
         "\n"
-        "> Bond AI (bondai.ru) — AI-сервис для управления портфелем облигаций для российских розничных инвесторов. "
-        "Отслеживает 1500+ облигаций MOEX в реальном времени с расчётом YTM, купонным календарём и AI-аналитикой "
-        "на базе Anthropic Claude. Базовый тариф бесплатен навсегда.\n"
-        "\n"
+        "> Облигации Московской биржи, купоны и расчёты по дате сделки.\n\n"
+        "## Открытые данные для агентов\n\n"
+        "- [Поиск выпусков](https://bondai.ru/api/public/v1/bonds) — параметр q принимает ISIN, SECID или название. "
+        "Переходите по detail к выпуску и по next к следующей странице каталога.\n"
+        "- [Описание запросов и полей OpenAPI](https://bondai.ru/api/public/v1/openapi.json)\n"
+        "- [Расчёт покупки](https://bondai.ru/calc/nkd) — в API calc/nkd передайте bond, settlement (ГГГГ-ММ-ДД), "
+        "clean_price_pct (% номинала) и quantity (штуки). В ответе purchase_total, валюта, НКД, даты купона и ссылка calculator. "
+        "Для доходности к погашению используйте calc/ytm. Неизвестная доходность обозначена null.\n\n"
         "## Продукт\n"
         "\n"
-        "- [Главная страница](https://bondai.ru/): Управление портфелем облигаций с AI-аналитикой и данными MOEX в реальном времени\n"
+        "- [Главная страница](https://bondai.ru/): Управление портфелем облигаций с AI-аналитикой и данными MOEX\n"
         "- [Учебник по облигациям](https://bondai.ru/uchebnik): Что такое YTM (доходность к погашению), НКД, оферта, виды облигаций (ОФЗ, корпоративные, ВДО), флоатеры и риски — образовательный материал для инвесторов\n"
         "- [Как посчитать доходность ОФЗ](https://bondai.ru/uchebnik/doxodnost-ofz): Купонная, текущая и эффективная доходность к погашению (YTM): формулы и пример с числами\n"
         "- [НКД по облигациям](https://bondai.ru/uchebnik/nkd): Что такое накопленный купонный доход, как он считается и почему сумма сделки отличается от котировки\n"
@@ -947,7 +940,7 @@ async def llms_txt():
         "\n"
         "## Ключевые возможности\n"
         "\n"
-        "- Данные MOEX ISS API в реальном времени (обновление каждые 5 минут)\n"
+        "- Каталог обновляется из MOEX ISS. Время получения справочных данных указано в API\n"
         "- AI-подбор портфеля по риск-профилю (от консервативного до агрессивного) на базе Claude\n"
         "- Купонный календарь с Telegram-уведомлениями о выплатах\n"
         "- Импорт портфеля из Т-Банк (Т-Инвестиции) по API\n"
@@ -959,7 +952,7 @@ async def llms_txt():
         "\n"
         "- Email: support@bondai.ru\n"
     )
-    return Response(content, media_type="text/plain; charset=utf-8")
+    return Response(content.replace("https://bondai.ru", PUBLIC_SITE), media_type="text/plain; charset=utf-8")
 
 
 # Donate: expose configured payment links to the frontend. Empty when unset →
