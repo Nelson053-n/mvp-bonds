@@ -495,7 +495,7 @@ async def _issue_calculator(render, bond, settlement, clean_price_pct, quantity)
   <div class="calc-grid">
     <div class="field"><label for="issue-code">ISIN или биржевой код</label><input id="issue-code" name="bond" value="{escape(bond or '')}" maxlength="32" required></div>
     <div class="field"><label for="issue-date">Дата расчёта</label><input id="issue-date" name="settlement" type="date" value="{settlement or date.today()}" required></div>
-    <div class="field"><label for="issue-price">Чистая цена, % номинала</label><input id="issue-price" name="clean_price_pct" type="number" min="0.000001" max="100000" step="any" value="{clean_price_pct if clean_price_pct is not None else ''}" required></div>
+    <div class="field"><label for="issue-price">Введённая чистая цена, % номинала</label><input id="issue-price" name="clean_price_pct" type="number" min="0.000001" max="100000" step="any" value="{clean_price_pct if clean_price_pct is not None else ''}" required></div>
     <div class="field"><label for="issue-quantity">Количество, шт.</label><input id="issue-quantity" name="quantity" type="number" min="1" max="1000000" step="1" value="{quantity}" required></div>
   </div><p><button type="submit" class="btn btn-primary">Рассчитать покупку</button></p>
   {result}</form>"""

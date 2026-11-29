@@ -351,3 +351,35 @@ async def test_robots_and_sitemap_reference_bonds(client):
     assert "Sitemap: https://bondai.ru/sitemap-bonds.xml" in robots
     sitemap = (await client.get("/sitemap.xml")).text
     assert "https://bondai.ru/bond</loc>" in sitemap
+
+
+async def test_public_previous_close_is_shared_without_rating_proxy(client, monkeypatch):
+    async def fake_catalog():
+        return [dict(_FAKE_BONDS[0], price=50.51, previous_trade_date="2026-11-26",
+                     listlevel=1, rating="AAA")]
+
+    async def fake_snapshot(secid, **kwargs):
+        return _make_snapshot(clean_price_percent=50.84, company_rating="AA", rating_source="listlevel")
+
+    monkeypatch.setattr(bond_pages, "_catalog_bonds", fake_catalog)
+    monkeypatch.setattr(moex_service, "get_bond_snapshot", fake_snapshot)
+    catalog = await client.get("/bond")
+    issue = await client.get("/bond/SU26238RMFS4")
+    assert catalog.status_code == issue.status_code == 200
+    assert 'data-v="50.51">50,51<br><small>26.11.2026' in catalog.text
+    assert 'class="kpi-value">50,51%</div>' in issue.text
+    assert 'Мосбиржа · TQOB · 26 ноября 2026' in issue.text
+    assert '50,84' not in issue.text
+    assert 'Полная цена (с НКД)' not in issue.text
+    assert 'rating-pill">AAA' not in catalog.text
+    assert 'Кредитный рейтинг</td><td>Нет данных' in issue.text
+    assert 'Уровень листинга Московской биржи</td><td>1' in issue.text
+
+
+def test_unavailable_previous_close_does_not_fall_back_to_latest_trade():
+    snapshot = _make_snapshot(clean_price_percent=50.84, company_rating="A+", rating_source="smartlab")
+    html = bond_pages._render_bond_page(snapshot, "TQOB", [], issue={"price": float("nan")})
+    assert 'class="kpi-value">Нет данных</div>' in html
+    assert '50,84' not in html
+    assert 'A+</div><div class="kpi-sub">Smart-Lab' in html
+    assert bond_pages._public_close({"price": 50.51, "previous_trade_date": "unknown"}) == (50.51, None)

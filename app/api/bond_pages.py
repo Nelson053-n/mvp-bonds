@@ -8,6 +8,7 @@ so crawler traffic never hammers MOEX/SmartLab.
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -73,6 +74,32 @@ def _fmt_money(v: float | None, digits: int = 2) -> str | None:
         return None
     s = f"{v:,.{digits}f}".replace(",", " ").replace(".", ",")
     return s
+
+
+def _public_close(row: dict) -> tuple[float | None, date | None]:
+    """Use only the official previous close from the shared MOEX board feed."""
+    try:
+        price = float(row["price"])
+    except (KeyError, TypeError, ValueError):
+        price = 0.0
+    try:
+        when = date.fromisoformat(row.get("previous_trade_date") or "")
+    except (TypeError, ValueError):
+        when = None
+    return (price if math.isfinite(price) and price > 0 else None), when
+
+
+def _close_context(row: dict, when: date | None) -> str:
+    parts = ["Мосбиржа"]
+    if row.get("board"):
+        parts.append(str(row["board"]))
+    parts.append(_fmt_date(when) if when else "дата торгов неизвестна")
+    return " · ".join(parts)
+
+
+def _listing_level(row: dict) -> int | None:
+    level = row.get("listlevel")
+    return level if type(level) is int and level in (1, 2, 3) else None
 
 
 def _freq_text(period_days: int | None) -> str | None:
@@ -436,17 +463,14 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     ccy = _CCY_SIGN.get(s.face_unit, s.face_unit)
     today = date.today()
 
-    price_rub = (s.clean_price_percent / 100.0 * s.nominal) if s.nominal else None
-    day_delta = (
-        s.clean_price_percent - s.prev_close_percent
-        if s.prev_close_percent is not None else None
-    )
-    cur_yield = (
-        round(s.coupon_rate / s.clean_price_percent * 100, 2)
-        if s.coupon_rate and s.clean_price_percent else None
-    )
+    close, close_date = _public_close(issue)
+    close_text = f"{_fmt_money(close)}%" if close is not None else None
+    close_context = _close_context(issue, close_date)
+    cur_yield = round(s.coupon_rate / close * 100, 2) if s.coupon_rate and close else None
     ytm = s.market_yield
-    rating_label = "Оценка по уровню листинга" if s.rating_source == "listlevel" else "Кредитный рейтинг"
+    rating_provider = {"smartlab": "Smart-Lab", "moex": "Мосбиржа"}.get(s.rating_source)
+    credit_rating = s.company_rating if rating_provider else None
+    listing = _listing_level(issue)
     # YTM > 100% with a near put date is yield-to-offer, not YTM — explain it.
     near_offer = None
     if ytm and ytm > 100:
@@ -458,8 +482,8 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
 
     # ── Auto-generated unique description (also used for meta/JSON-LD) ──
     desc_bits = [f"«{s.name}» — {kind}, торгуется на Московской бирже под тикером {secid}."]
-    desc_bits.append(f"Текущая цена — {_fmt_money(s.clean_price_percent)}% от номинала"
-                     + (f" ({_fmt_money(price_rub)} ₽)" if price_rub else "") + ".")
+    if close_text:
+        desc_bits.append(f"Цена закрытия предыдущей сессии — {close_text} от номинала ({close_context}).")
     if ytm is not None and not near_offer:
         desc_bits.append(f"Доходность к погашению (YTM) — {_fmt_money(ytm)}% годовых.")
     if s.coupon and s.coupon_rate:
@@ -477,7 +501,8 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     description = " ".join(desc_bits)
 
     meta_desc = (
-        f"{s.name} ({identifiers}): цена {_fmt_money(s.clean_price_percent)}%"
+        f"{s.name} ({identifiers})"
+        + (f": цена закрытия {close_text}" if close_text else ": цена закрытия не опубликована")
         + (f", доходность {_fmt_money(ytm)}%" if ytm is not None and not near_offer else "")
         + (f", купон {_fmt_money(s.coupon_rate)}%" if s.coupon_rate else "")
         + (f", погашение {_fmt_date(s.maturity_date)}" if s.maturity_date else "")
@@ -491,22 +516,21 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
 
     # ── KPI cards ──
     kpis: list[str] = []
-    day_html = ""
-    if day_delta is not None and abs(day_delta) >= 0.005:
-        cls = "green" if day_delta > 0 else "red"
-        day_html = f'<div class="kpi-sub"><span class="kpi-value {cls}" style="font-size:12px">{"+" if day_delta > 0 else ""}{_fmt_money(day_delta)} п.п. за день</span></div>'
-    kpis.append(f'<div class="kpi"><div class="kpi-label">Цена</div><div class="kpi-value">{_fmt_money(s.clean_price_percent)}%</div>'
-                + (f'<div class="kpi-sub">{_fmt_money(price_rub)} ₽</div>' if price_rub else "") + day_html + "</div>")
+    kpis.append('<div class="kpi"><div class="kpi-label">Цена закрытия предыдущей сессии</div>'
+                f'<div class="kpi-value">{close_text or "Нет данных"}</div>'
+                + (f'<div class="kpi-sub">{e(close_context)} · % от номинала</div>' if close_text else "")
+                + "</div>")
     if ytm is not None:
-        ytm_label = "Доходность к оферте" if near_offer else "Доходность (YTM)"
+        ytm_label = "Доходность к оферте" if near_offer else "Биржевая доходность (YTM)"
         kpis.append(f'<div class="kpi"><div class="kpi-label">{ytm_label}</div><div class="kpi-value green">{_fmt_money(ytm)}%</div></div>')
     if s.coupon_rate:
         kpis.append(f'<div class="kpi"><div class="kpi-label">Ставка купона</div><div class="kpi-value">{_fmt_money(s.coupon_rate)}%</div>'
                     + (f'<div class="kpi-sub">{_fmt_money(s.coupon)} ₽ за выплату</div>' if s.coupon else "") + "</div>")
     if cur_yield:
-        kpis.append(f'<div class="kpi"><div class="kpi-label">Текущая доходность</div><div class="kpi-value">{_fmt_money(cur_yield)}%</div></div>')
-    if s.company_rating:
-        kpis.append(f'<div class="kpi"><div class="kpi-label">{rating_label}</div><div class="kpi-value">{e(s.company_rating)}</div></div>')
+        kpis.append(f'<div class="kpi"><div class="kpi-label">Купонная доходность к закрытию</div><div class="kpi-value">{_fmt_money(cur_yield)}%</div></div>')
+    if credit_rating:
+        kpis.append(f'<div class="kpi"><div class="kpi-label">Кредитный рейтинг</div>'
+                    f'<div class="kpi-value">{e(credit_rating)}</div><div class="kpi-sub">{e(rating_provider)}</div></div>')
     if s.aci is not None:
         kpis.append(f'<div class="kpi"><div class="kpi-label">НКД</div><div class="kpi-value">{_fmt_money(s.aci)} ₽</div></div>')
 
@@ -539,10 +563,9 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
         rows.append(("Оферта", _fmt_date(s.offer_date)))
     if s.aci is not None:
         rows.append(("НКД (накопленный купонный доход)", f"{_fmt_money(s.aci)} ₽"))
-    if price_rub and s.aci is not None:
-        rows.append(("Полная цена (с НКД)", f"{_fmt_money(price_rub + s.aci)} ₽"))
-    if s.company_rating:
-        rows.append((rating_label, s.company_rating))
+    rows.append(("Кредитный рейтинг", f"{credit_rating} ({rating_provider})" if credit_rating else "Нет данных"))
+    if listing is not None:
+        rows.append(("Уровень листинга Московской биржи", str(listing)))
     rows.append(("Доступна неквалифицированным инвесторам", "Нет, только для квалов" if s.is_qual else "Да"))
     params_html = "".join(f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in rows)
 
@@ -563,9 +586,9 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
     if ytm is not None:
         a = (f"Доходность к оферте {_fmt_date(near_offer)} составляет {_fmt_money(ytm)}% годовых."
              if near_offer else
-             f"Доходность к погашению (YTM) составляет {_fmt_money(ytm)}% годовых при цене {_fmt_money(s.clean_price_percent)}% от номинала.")
+             f"Биржевая доходность к погашению (YTM) — {_fmt_money(ytm)}% годовых; это отдельный показатель MOEX, не расчёт на показанной цене закрытия.")
         if cur_yield:
-            a += f" Текущая купонная доходность — {_fmt_money(cur_yield)}% годовых."
+            a += f" Купонная доходность к цене закрытия — {_fmt_money(cur_yield)}% годовых."
         faq.append((f"Какая доходность у облигации {s.name}?", a))
     if s.next_coupon_date and s.next_coupon_date >= today and s.coupon:
         faq.append((f"Когда следующий купон по {s.name}?",
@@ -575,11 +598,10 @@ def _render_bond_page(s: BondSnapshot, board: str | None, related: list[dict],
         if s.offer_date and s.offer_date >= today:
             a += f" Ближайшая оферта (право досрочного выкупа) — {_fmt_date(s.offer_date)}."
         faq.append((f"Когда погашение облигации {s.name}?", a))
-    if price_rub:
-        a = f"Текущая цена — {_fmt_money(s.clean_price_percent)}% от номинала, то есть {_fmt_money(price_rub)} ₽."
-        if s.aci is not None:
-            a += f" С учётом НКД ({_fmt_money(s.aci)} ₽) покупка одной облигации обойдётся примерно в {_fmt_money(price_rub + s.aci)} ₽."
-        faq.append((f"Сколько стоит облигация {s.name}?", a))
+    if close_text:
+        faq.append((f"Сколько стоит облигация {s.name}?",
+                    f"Цена закрытия предыдущей сессии — {close_text} от номинала ({close_context}). "
+                    "Полную сумму с НКД на выбранную дату можно посчитать в калькуляторе."))
     faq_html = "".join(
         f'<div class="faq-item"><h3>{e(q)}</h3><p>{e(a)}</p></div>' for q, a in faq
     )
@@ -1234,9 +1256,11 @@ async def bonds_catalog() -> HTMLResponse:
             yrs = (date.fromisoformat(mat_key) - today).days / 365
             years_disp, years_key = f"{yrs:.1f}".replace(".", ","), f"{yrs:.2f}"
         my = b.get("market_yield")
-        rating = b.get("rating")
-        rb = _rating_bucket(rating, b["board"])
-        rating_html = f'<span class="rating-pill">{e(rating)}</span>' if rating else "—"
+        # The batch feed contains no confirmed credit ratings; do not use its
+        # compatibility proxy in public strategies or render it as a rating.
+        rb = _rating_bucket(None, b["board"])
+        listing = _listing_level(b)
+        close, close_date = _public_close(b)
 
         # Duration to the nearest event (offer if sooner than maturity), like the yield map
         horizon_yrs = None
@@ -1280,9 +1304,12 @@ async def bonds_catalog() -> HTMLResponse:
             f'<td class="num y" data-v="{my if my is not None else ""}">{_fmt_money(my) or "—"}</td>'
             f'<td class="num" data-v="{b.get("coupon_percent") or ""}">{_fmt_money(b.get("coupon_percent")) or "—"}</td>'
             f'<td class="num" data-v="{b.get("coupon_frequency") or ""}">{b.get("coupon_frequency") or "—"}</td>'
-            f'<td class="num" title="Цена закрытия {e(b.get("previous_trade_date") or "")}" data-v="{b["price"]}">{_fmt_money(b["price"])}</td>'
-            f'<td class="num risk" data-v="{risk_key}">{risk_disp}</td>'
-            f'<td data-v="{e(rating or "")}">{rating_html}</td>'
+            f'<td class="num" title="{e(_close_context(b, close_date))}" data-v="{close if close is not None else ""}">'
+            f'{_fmt_money(close) or "—"}'
+            + (f'<br><small>{close_date.strftime("%d.%m.%Y") if close_date else "дата неизвестна"}</small>' if close is not None else "")
+            + '</td>'
+            + f'<td class="num risk" data-v="{risk_key}">{risk_disp}</td>'
+            f'<td data-v="{listing or ""}">{listing if listing is not None else "—"}</td>'
             f'<td class="num" data-v="{mat_key}">{mat_disp}</td>'
             f'<td class="num" data-v="{off_key}">{off_disp}</td>'
             "</tr>"
@@ -1310,7 +1337,7 @@ async def bonds_catalog() -> HTMLResponse:
     </div>
   </div>
   <p class="ymap-sub">Рыночная доходность к погашению (YTM) по дюрации или сроку: каждая точка — выпуск
-  облигации, цвет — кредитный рейтинг. Карта доходности ОФЗ показывает кривую госбумаг, корпоративные
+  облигации, цвет — отдельная группа ОФЗ или кредитная категория при наличии подтверждённых данных. Карта доходности ОФЗ показывает кривую госбумаг, корпоративные
   торгуются с премией к ней, валютные (замещающие и юаневые) — в своей шкале доходности.</p>
   <div class="ymap-wrap">
     <canvas id="ymap"></canvas>
@@ -1331,11 +1358,11 @@ async def bonds_catalog() -> HTMLResponse:
 </section>
 <script id="map-data" type="application/json">{map_json}</script>
 <div class="cat-toolbar" style="margin-bottom:8px">
-  <span class="strat-label">Стратегии:</span>
+  <span class="strat-label">Стратегии (пока только ОФЗ: рейтинги в пакетной выдаче не подтверждены):</span>
   <div class="chips" id="strat-chips">
     <button class="chip" data-strat="deposit" title="Надёжные бумаги (ОФЗ и рейтинг AAA–AA) со сроком 1–3 года">Альтернатива депозиту</button>
     <button class="chip" data-strat="balanced" title="Рейтинг BBB и выше, срок 1–5 лет">Сбалансированная</button>
-    <button class="chip" data-strat="hy" title="Высокая доходность, рейтинг BB и ниже — повышенный риск">High Yield (ВДО)</button>
+    <button class="chip" data-strat="hy" disabled title="Нужен подтверждённый кредитный рейтинг">High Yield (ВДО)</button>
   </div>
 </div>
 <div class="cat-toolbar">
@@ -1351,7 +1378,7 @@ async def bonds_catalog() -> HTMLResponse:
   </div>
 </div>
 <div class="cat-count" id="cat-count"></div>
-<p class="scroll-hint">← Таблицу можно прокручивать по горизонтали: рейтинг, погашение и оферта — справа.</p>
+<p class="scroll-hint">← Таблицу можно прокручивать по горизонтали: листинг, погашение и оферта — справа.</p>
 <div class="table-scroll">
 <table class="cat-table" id="cat-table">
 <thead><tr>
@@ -1362,9 +1389,9 @@ async def bonds_catalog() -> HTMLResponse:
   <th data-col="4" title="Доходность к погашению (YTM), % годовых">Доходн.&nbsp;%<span class="dir"></span></th>
   <th data-col="5">Купон&nbsp;%<span class="dir"></span></th>
   <th data-col="6" title="Число купонных выплат в год">Выплат<span class="dir"></span></th>
-  <th data-col="7" title="Цена в % от номинала">Цена&nbsp;%<span class="dir"></span></th>
+  <th data-col="7" title="Официальное закрытие предыдущей сессии, % от номинала">Закрытие&nbsp;%<span class="dir"></span></th>
   <th data-col="8" title="Примерное изменение цены при росте ключевой ставки на 2 п.п. (рыночный риск)">При&nbsp;+2%<span class="dir"></span></th>
-  <th data-col="9">Рейтинг<span class="dir"></span></th>
+  <th data-col="9" title="Уровень листинга Московской биржи, не кредитный рейтинг">Листинг<span class="dir"></span></th>
   <th data-col="10">Погашение<span class="dir"></span></th>
   <th data-col="11">Оферта<span class="dir"></span></th>
 </tr></thead>
@@ -1372,9 +1399,9 @@ async def bonds_catalog() -> HTMLResponse:
 </table>
 </div>
 <p style="margin-top:18px">Каталог облигаций, торгующихся на Московской бирже: ОФЗ и корпоративные облигации
-с текущей ценой, доходностью к погашению, купоном и датами погашения и оферты. Сортируйте таблицу кликом
+с ценой закрытия предыдущей сессии, биржевой доходностью, купоном и датами погашения и оферты. Сортируйте таблицу кликом
 по заголовку колонки, фильтруйте по типу и доходности. На странице каждой бумаги — купонный календарь,
-НКД, рейтинг и FAQ. Незнакомые термины — в <a href="/uchebnik">учебнике по облигациям</a>,
+НКД, рейтинг при наличии источника и FAQ. Незнакомые термины — в <a href="/uchebnik">учебнике по облигациям</a>,
 посчитать самостоятельно — в <a href="/calc">калькуляторах НКД и YTM</a>.</p>
 <p>Карта доходности облигаций выше строится по рыночной доходности (YTM) и расчётной дюрации каждого
 выпуска: отдельно карта доходности ОФЗ, корпоративных и валютных облигаций (замещающие и юаневые выпуски).
