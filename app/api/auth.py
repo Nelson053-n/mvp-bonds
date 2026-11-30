@@ -6,8 +6,11 @@ import logging
 import re
 import secrets
 import time
+from urllib.parse import parse_qs
 
+import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.api.deps import SESSION_COOKIE, get_current_user
@@ -53,6 +56,7 @@ class UserResponse(BaseModel):
     is_pro: bool = False
     pro_until: str | None = None  # ISO date; None = lifetime (or not Pro)
     has_email: bool = False  # адрес не отдаём, только факт: фронт предлагает его добавить
+    test_mode: bool = False
 
 
 def _set_session_cookie(response: Response, request: Request, token: str) -> None:
@@ -141,7 +145,71 @@ async def get_me(current_user: dict = Depends(get_current_user)) -> dict:
         "is_pro": bool(user.get("is_pro")) if user else False,
         "pro_until": (user.get("pro_until") if user else None),
         "has_email": bool(user.get("email")) if user else False,
+        "test_mode": (settings.test_mode_role in ("issuer", "sandbox") and len(settings.test_mode_key) >= 32
+                      and current_user["username"] == settings.test_mode_username),
     }
+
+
+@router.post("/test-mode", response_class=HTMLResponse)
+async def enter_test_mode(current_user: dict = Depends(get_current_user)):
+    if (settings.test_mode_role != "issuer" or len(settings.test_mode_key) < 32
+            or current_user["username"] != settings.test_mode_username):
+        raise HTTPException(404)
+    now = int(time.time())
+    code = jwt.encode({"iss": "https://bondai.ru", "aud": "https://test.bondai.ru",
+                       "sub": current_user["username"], "iat": now, "exp": now + 60,
+                       "jti": secrets.token_hex(16)}, settings.test_mode_key, algorithm="HS256")
+    return HTMLResponse(
+        '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Тестовый режим</title>'
+        '<form method="post" action="https://test.bondai.ru/auth/test-mode/accept">'
+        f'<input type="hidden" name="code" value="{code}">'
+        '<button>Открыть тестовый кабинет</button></form><script>document.forms[0].submit()</script>',
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@router.post("/test-mode/accept", response_class=HTMLResponse)
+async def accept_test_mode(request: Request):
+    if settings.test_mode_role != "sandbox" or len(settings.test_mode_key) < 32:
+        raise HTTPException(404)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 2048:
+            raise HTTPException(413)
+    try:
+        code = parse_qs(body.decode("ascii"), max_num_fields=1)["code"][0]
+        payload = jwt.decode(
+            code, settings.test_mode_key, algorithms=["HS256"], issuer="https://bondai.ru",
+            audience="https://test.bondai.ru",
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "jti"]},
+        )
+    except (jwt.InvalidTokenError, ValueError, KeyError, IndexError):
+        raise HTTPException(403, "Ссылка устарела. Откройте тестовый режим в основном кабинете.")
+    if payload["sub"] != settings.test_mode_username or not re.fullmatch(r"[0-9a-f]{32}", payload["jti"]):
+        raise HTTPException(403)
+    user = storage_service.get_user_by_username(settings.test_mode_username)
+    if user is None or user["is_admin"]:
+        raise HTTPException(403)
+    # Keep the nonce until after expiry, including across a wall-clock window boundary.
+    with storage_service._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM rate_limits WHERE key LIKE 'test-entry:%' AND window_start < ?", (int(time.time()),))
+        used = conn.execute("INSERT OR IGNORE INTO rate_limits (key,window_start,count) VALUES (?,?,1)",
+                            ("test-entry:" + payload["jti"], payload["exp"])).rowcount
+        if not used:
+            raise HTTPException(403, "Этот переход уже использован.")
+        conn.commit()
+    response = HTMLResponse(
+        '<!doctype html><meta charset="utf-8"><title>Тестовый режим</title>'
+        '<a href="/app">Открыть кабинет</a>'
+        '<script>localStorage.setItem("mvp_logged_in","1");location.replace("/app");</script>',
+        headers={"Cache-Control": "no-store"},
+    )
+    _set_session_cookie(response, request, auth_service.create_token(
+        user["id"], user["username"], token_version=user["token_version"],
+    ))
+    return response
 
 
 class ChangePasswordInput(BaseModel):

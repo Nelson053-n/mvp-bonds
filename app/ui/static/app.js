@@ -5050,6 +5050,10 @@
             return;
           }
           const meData = await res.json();
+          const sandbox = location.hostname === 'test.bondai.ru';
+          document.getElementById('test-mode-card').hidden = !meData.test_mode;
+          document.getElementById('test-mode-enter').hidden = !meData.test_mode || sandbox;
+          document.getElementById('test-mode-exit').hidden = !meData.test_mode || !sandbox;
           setupAdminNav(meData.is_admin || false);
           window._isPro = !!meData.is_pro;
           if (window._isPro) {

@@ -1,9 +1,9 @@
-const CACHE_NAME = 'bond-ai-v151';
+const CACHE_NAME = 'bond-ai-v152';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/static/translations.js?v=150',
   '/static/styles.css?v=150',
-  '/static/app.js?v=150',
+  '/static/app.js?v=152',
   '/static/accounting.js?v=150',
 ];
 

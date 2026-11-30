@@ -18,6 +18,17 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/static/styles.css?v=151">
+    <style>
+      #test-mode-card[hidden], #test-mode-card [hidden] { display: none !important; }
+      #test-mode-card .card-header { gap: 8px; justify-content: space-between; }
+      #test-mode-card .card-title { flex: 0 0 auto; }
+      #test-mode-card form, #test-mode-card .btn { min-width: 0; max-width: 100%; }
+      #test-mode-card form { display: flex; margin: 0; }
+      #test-mode-card .btn { min-height: 36px; height: auto; padding-block: 6px; white-space: normal; text-align: center; }
+      #test-mode-card .card-body { color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+      #test-mode-card .card-body p { margin: 0; }
+      #test-mode-card .card-body p + p { margin-top: 4px; }
+    </style>
   </head>
   <body>
 
@@ -473,6 +484,19 @@
 
         <!-- ── TAB: Account ── -->
         <div id="stab-account" class="stab-content">
+          <div id="test-mode-card" class="card" hidden>
+            <div class="card-header">
+              <h2 class="card-title">Тестовый режим</h2>
+              <form id="test-mode-enter" action="/auth/test-mode" method="post" hidden>
+                <button class="btn btn-secondary" type="submit">Включить тестовый режим</button>
+              </form>
+              <a id="test-mode-exit" class="btn btn-secondary" href="https://bondai.ru/app" hidden>Вернуться в основной кабинет</a>
+            </div>
+            <div class="card-body">
+              <p><strong>Добавлено:</strong> журнал «Деньги и операции» и покупка внебиржевых облигаций по своей цене.</p>
+              <p><strong>Можно проверить:</strong> на копии портфеля добавить бумагу, зачислить амортизацию в свободные деньги и отменить выплату.</p>
+            </div>
+          </div>
           <div class="panel-cols panel-cols-2">
             <div class="card">
               <div class="card-header">
@@ -1662,7 +1686,7 @@
 
     <!-- __SHARE_INJECT__ -->
     <script src="/static/translations.js?v=151"></script>
-    <script src="/static/app.js?v=151"></script>
+    <script src="/static/app.js?v=152"></script>
     <script src="/static/accounting.js?v=151"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

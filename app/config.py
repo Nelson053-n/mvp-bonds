@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +17,9 @@ class Settings(BaseSettings):
     jwt_expiry_hours: int = 72
     session_cookie_name: str = "bondai_session"
     manual_accounting_enabled: bool = False
+    test_mode_role: Literal["off", "issuer", "sandbox"] = "off"
+    test_mode_key: str = ""
+    test_mode_username: str = "nelson"
     # Dedicated key for encrypting stored broker tokens (T-Bank API tokens in
     # portfolio_sync.tbank_token_enc). Kept SEPARATE from jwt_secret so that
     # rotating MVP_JWT_SECRET (a standard security practice) does NOT break
