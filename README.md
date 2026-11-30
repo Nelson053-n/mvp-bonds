@@ -43,11 +43,19 @@ SMTP-переменные (`MVP_SMTP_*`) — опционально для email
 
 ## Тесты
 
+Тестовые инструменты устанавливаются только в окружение разработки или CI:
+
 ```bash
+python -m pip install --only-binary=:all: --no-deps --require-hashes -r ops/locks/build-pip.txt
+python -m pip install -r requirements-test.txt
 pytest                              # все тесты с покрытием
 pytest tests/test_api.py           # один файл
 pytest tests/test_api.py::test_health  # один тест
 ```
+
+### Рабочий Docker-образ
+
+Установщик `pip`, встроенный `ensurepip` и тестовые инструменты не нужны сервису после сборки. Для отделения runtime от существующего проверенного релиза используется `ops/runtime/build.py` (аргументы описаны в начале скрипта). Для приёмки передайте `ops/runtime/verify.py` на stdin интерпретатора конечного образа: `docker run --rm -i --network=none --entrypoint python "$IMAGE" -I - < ops/runtime/verify.py`. Не устанавливайте пакеты в запущенный сервис. При изменении зависимостей собирайте их в отдельной сборочной стадии с `ops/locks/build-pip.txt` и переносите только проверенные runtime-пакеты, сохраняя код текущего релиза.
 
 ## Архитектура
 
