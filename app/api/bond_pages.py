@@ -885,6 +885,11 @@ font-weight:600;cursor:default}
 .pg-info{color:var(--faint);margin-right:4px}
 .pg-total{color:var(--faint);margin-left:4px}
 .pg-gap{color:var(--faint);padding:0 2px}
+.yl-h{display:block;font-size:9px;font-weight:400;color:var(--faint);margin-top:2px;white-space:nowrap}
+.yl-badge{display:inline-block;margin-left:4px;padding:0 5px;border-radius:6px;font-size:9px;font-weight:600;
+background:rgba(245,158,11,.16);color:#d97706;border:1px solid rgba(245,158,11,.35);vertical-align:middle;
+white-space:nowrap;cursor:help}
+.yl-note{font-size:12px;color:var(--muted);max-width:820px;margin:10px 0 4px;line-height:1.5}
 /* The 12-column table needs more than the 920px article width: widen the page
    shell for the catalog only, so nothing is cut off on a normal desktop. */
 body.catalog main.wrap{max-width:1320px}
@@ -1295,6 +1300,125 @@ def _catalog_pager(state: dict, page: int, pages: int, total: int) -> str:
     return "".join(parts)
 
 
+_CATALOG_PER_PAGE = 100
+_CATALOG_CACHE_MAX = 48
+_catalog_pages_cache: dict[str, tuple[str, float]] = {}
+
+# Порог «проблемной» бумаги: цена заметно ниже номинала или доходность,
+# которая получается только если эмитент расплатится. Такие значения нельзя
+# показывать без пометки — их легко принять за ожидаемый доход.
+_DISTRESS_PRICE_PCT = 60.0
+_DISTRESS_YIELD_PCT = 100.0
+
+# Ключ сортировки в query-параметре -> поле записи выпуска.
+_CATALOG_SORT_FIELDS = {
+    "name": "name", "years": "years", "duration": "duration", "yield": "ytm",
+    "coupon": "coupon", "freq": "freq", "close": "close", "risk": "risk",
+    "listing": "listing", "maturity": "maturity", "offer": "offer",
+}
+
+
+def _catalog_state(request: Request) -> dict:
+    """Разобранное состояние каталога из query-параметров (с ограничениями)."""
+    def _num(name: str, cast, default=None):
+        raw = (request.query_params.get(name) or "").strip().replace(",", ".")
+        if not raw:
+            return default
+        try:
+            return cast(raw)
+        except (TypeError, ValueError):
+            return default
+
+    page = _num("page", int, 1) or 1
+    board = (request.query_params.get("board") or "all").lower()
+    strat = (request.query_params.get("strat") or "").lower()
+    sort = (request.query_params.get("sort") or "").lower()
+    dir_ = (request.query_params.get("dir") or "asc").lower()
+    return {
+        "page": max(1, page),
+        "sort": sort if sort in _CATALOG_SORT_FIELDS else "",
+        "dir": "desc" if dir_ == "desc" else "asc",
+        "board": board if board in ("all", "tqob", "tqcb") else "all",
+        "strat": strat if strat in ("deposit", "balanced", "hy") else "",
+        "q": (request.query_params.get("q") or "").strip()[:64],
+        "ymin": _num("ymin", float),
+        "ymax": _num("ymax", float),
+    }
+
+
+def _catalog_url(state: dict, **overrides) -> str:
+    """URL каталога с учётом состояния; значения по умолчанию опускаются."""
+    merged = {**state, **overrides}
+    pairs: list[tuple[str, str]] = []
+    if merged.get("board") and merged["board"] != "all":
+        pairs.append(("board", merged["board"].upper()))
+    if merged.get("strat"):
+        pairs.append(("strat", merged["strat"]))
+    if merged.get("q"):
+        pairs.append(("q", merged["q"]))
+    if merged.get("ymin") is not None:
+        pairs.append(("ymin", f"{merged['ymin']:g}"))
+    if merged.get("ymax") is not None:
+        pairs.append(("ymax", f"{merged['ymax']:g}"))
+    if merged.get("sort"):
+        pairs.append(("sort", merged["sort"]))
+        pairs.append(("dir", merged.get("dir", "asc")))
+    if merged.get("page", 1) > 1:
+        pairs.append(("page", str(merged["page"])))
+    return "/bond" + (("?" + "&".join(f"{k}={quote(str(v))}" for k, v in pairs)) if pairs else "")
+
+
+def _catalog_arrow(state: dict, field: str) -> str:
+    if state["sort"] != field:
+        return ""
+    return "▲" if state["dir"] == "asc" else "▼"
+
+
+def _catalog_sort_th(state: dict, num: int, field: str, label: str, title: str = "",
+                     extra: str = "") -> str:
+    """Заголовок-ссылка: сортировка работает и без JavaScript, и при пагинации."""
+    nxt = "desc" if (state["sort"] == field and state["dir"] == "asc") else "asc"
+    href = e(_catalog_url(state, sort=field, dir=nxt, page=1))
+    aria = ""
+    if state["sort"] == field:
+        aria = ' aria-sort="%s"' % ("ascending" if state["dir"] == "asc" else "descending")
+    t = f' title="{e(title)}"' if title else ""
+    arrow = f'<span class="dir">{_catalog_arrow(state, field)}</span>'
+    return (f'<th data-col="{num}"{t}{extra}{aria}>'
+            f'<a class="th-sort" href="{href}" rel="nofollow">{label}{arrow}</a></th>')
+
+
+def _catalog_pager(state: dict, page: int, pages: int, total: int) -> str:
+    """Постраничная навигация: ссылки, работают без JavaScript."""
+    if pages <= 1:
+        return ""
+    parts = ['<nav class="cat-pager" aria-label="Страницы каталога">',
+             f'<span class="pg-info">Страница {page} из {pages}</span>']
+    if page > 1:
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}" rel="first">« Первая</a>')
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page - 1))}" rel="prev">‹ Назад</a>')
+    lo = max(1, page - 2)
+    hi = min(pages, page + 2)
+    if lo > 1:
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}">1</a>')
+        if lo > 2:
+            parts.append('<span class="pg-gap">…</span>')
+    for n in range(lo, hi + 1):
+        if n == page:
+            parts.append(f'<span class="pg-btn active" aria-current="page">{n}</span>')
+        else:
+            parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=n))}">{n}</a>')
+    if hi < pages:
+        if hi < pages - 1:
+            parts.append('<span class="pg-gap">…</span>')
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}">{pages}</a>')
+    if page < pages:
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page + 1))}" rel="next">Вперёд ›</a>')
+        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}" rel="last">Последняя »</a>')
+    parts.append(f'<span class="pg-total">всего {total}</span></nav>')
+    return "".join(parts)
+
+
 @router.api_route("/bond", response_class=HTMLResponse, methods=["GET", "HEAD"])
 async def bonds_catalog(request: Request) -> HTMLResponse:
     """Public catalog of all traded MOEX bonds — crawl entry point for /bond/{secid}.
@@ -1359,13 +1483,15 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
         close, close_date = _public_close(b)
 
         horizon_yrs = None
-        for iso_key in (off_key, mat_key):
+        event_kind, event_iso, event_days = "", "", None
+        for kind, iso_key in (("оферта", off_key), ("погашение", mat_key)):
             if iso_key:
                 d_evt = date.fromisoformat(iso_key)
-                if d_evt > today:
-                    h = (d_evt - today).days / 365
+                days = (d_evt - today).days
+                if days > 0:
+                    h = days / 365
                     if horizon_yrs is None or h < horizon_yrs:
-                        horizon_yrs = h
+                        horizon_yrs, event_kind, event_iso, event_days = h, kind, iso_key, days
         dur = None
         if my and 0 < my <= 100 and horizon_yrs:
             dur = _macaulay_duration(b.get("coupon_percent"), b.get("coupon_frequency"),
@@ -1396,6 +1522,8 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
             "maturity": mat_key, "offer": off_key,
             "mat_disp": mat_disp, "off_disp": off_disp, "years_disp": years_disp,
             "dur_disp": dur_disp, "risk_disp": risk_disp,
+            "event_kind": event_kind, "event_iso": event_iso,
+            "event_disp": _dmy(event_iso)[0] if event_iso else "", "event_days": event_days,
             "close_date": close_date, "b": b,
         })
 
@@ -1468,6 +1596,28 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
         years_v = format(it["years"], ".2f") if it["years"] is not None else ""
         dur_v = format(it["duration"], ".2f") if it["duration"] is not None else ""
         risk_v = format(it["risk"], ".2f") if it["risk"] is not None else ""
+        # Доходность без горизонта неоднозначна: MOEX приводит её к ближайшему
+        # событию (оферта или погашение), и при коротком сроке и глубоком
+        # дисконте получаются тысячи процентов. Показываем событие и метку.
+        ytm_html = _fmt_money(my) or "—"
+        if my is not None and it["event_iso"]:
+            ytm_html += (
+                f'<small class="yl-h" title="Доходность приведена к ближайшему событию: '
+                f'{it["event_kind"]} {it["event_disp"]}, через {it["event_days"]} дн.">'
+                f'{it["event_kind"]} {it["event_disp"]}</small>'
+            )
+        price_for_badge = close if close is not None else None
+        distressed = ((price_for_badge is not None and price_for_badge < _DISTRESS_PRICE_PCT)
+                      or (my is not None and my > _DISTRESS_YIELD_PCT))
+        if distressed:
+            price_part = (f'Цена {_fmt_money(price_for_badge)}% от номинала против 100% при погашении. '
+                          if price_for_badge is not None else "")
+            ytm_html += (
+                '<span class="yl-badge" title="' + e(
+                    price_part + "Рынок оценивает выпуск как проблемный: такая доходность получится, "
+                    "только если эмитент расплатится полностью. Это не ожидаемый доход."
+                ) + '">дисконт</span>'
+            )
         rows_html.append(
             f'<tr data-board="{e(b["board"])}" data-yield="{my if my is not None else ""}"'
             f' data-years="{years_v}" data-rb="{it["rb"]}">'
@@ -1476,7 +1626,7 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
             f'<a href="/bond/{e(b["ticker"])}">{e(b["name"])}</a></td>'
             f'<td class="num" data-v="{years_v}">{it["years_disp"]}</td>'
             f'<td class="num" data-v="{dur_v}">{it["dur_disp"]}</td>'
-            f'<td class="num y" data-v="{my if my is not None else ""}">{_fmt_money(my) or "—"}</td>'
+            f'<td class="num y" data-v="{my if my is not None else ""}">{ytm_html}</td>'
             f'<td class="num" data-v="{it["coupon"] or ""}">{_fmt_money(it["coupon"]) or "—"}</td>'
             f'<td class="num" data-v="{it["freq"] or ""}">{it["freq"] or "—"}</td>'
             f'<td class="num" title="{e(_close_context(b, close_date))}" data-v="{close if close is not None else ""}">'
@@ -1607,6 +1757,10 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
 <tbody id="cat-body">{"".join(rows_html)}</tbody>
 </table>
 </div>
+<p class="yl-note">Доходность приведена к ближайшему событию — оферте или погашению (подписано под значением
+в колонке «Доходн. %»). Если бумага торгуется сильно ниже номинала, высокая доходность — не ожидаемый доход,
+а оценка рынком риска: она получится, только если эмитент расплатится полностью. Такие выпуски помечены
+как «дисконт».</p>
 {_catalog_pager(state, page, pages, total)}
 <p style="margin-top:18px">Каталог облигаций, торгующихся на Московской бирже: ОФЗ и корпоративные облигации
 с ценой закрытия предыдущей сессии, биржевой доходностью, купоном и датами погашения и оферты. Сортируйте таблицу кликом
