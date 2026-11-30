@@ -35,6 +35,8 @@ def _catalog(monkeypatch):
         _bond("DISTP001", "Дисконтная бумага", 12.4, 6166.86, maturity_days=204),
         _bond("OFFER001", "С офертой", 51.49, 2435.57, maturity_days=430, offer_days=73),
         _bond("HIGHLY01", "Высокая доходность", 95.0, 150.0, maturity_days=900),
+        # Длинная ОФЗ с низким купоном: цена 55% — это норма, не признак дефолта.
+        _bond("LOWCP001", "Длинная ОФЗ", 55.0, 16.5, maturity_days=3800),
     ]
 
     async def fake():
@@ -98,6 +100,13 @@ async def test_normal_bond_has_no_marker(client):
     normal = _yield_cell(await _html(client), "NORMAL01")
     assert "дисконт" not in normal, "обычная бумага помечена как дисконт"
     assert "yl-badge" not in normal
+
+
+async def test_low_coupon_ofz_below_par_is_not_marked(client):
+    """Длинная ОФЗ с низким купоном торгуется по 55% — это не «дисконт-риск»."""
+    cell = _yield_cell(await _html(client), "LOWCP001")
+    assert "yl-badge" not in cell, "нормальная ОФЗ с ценой ниже номинала помечена как проблемная"
+    assert "yl-h" in cell, "горизонт всё равно должен быть подписан"
 
 
 async def test_marker_does_not_break_row_shape(client):
