@@ -36,7 +36,9 @@ def build(source, expected, revision, output):
     extra = {'io.bondai.runtime.base-image': expected, 'io.bondai.runtime.git-revision': revision}
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory() as tmp:
-        shutil.copyfile(root / 'requirements.txt', Path(tmp) / 'requirements.txt')
+        manifest = Path(tmp) / 'requirements.txt'
+        shutil.copyfile(root / 'requirements.txt', manifest)
+        manifest.chmod(0o644)  # restrictive host umasks must not hide it from the service user
         shutil.copyfile(root / 'ops/runtime/Dockerfile', Path(tmp) / 'Dockerfile')
         args = ['docker', 'build', '--network=none', '--pull=false', '--build-arg', f'RELEASE_IMAGE={source}']
         for k, target in mapping.items():
