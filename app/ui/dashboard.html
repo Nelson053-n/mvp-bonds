@@ -577,10 +577,10 @@
                 <table>
                   <thead>
                     <tr>
-                      <th data-i18n="settings.portfolios.col.name">Название</th>
-                      <th data-i18n="settings.portfolios.col.count">Инструментов</th>
-                      <th data-i18n="settings.portfolios.col.sum">Сумма</th>
-                      <th data-i18n="settings.portfolios.col.risk">Риск</th>
+                      <th data-sort data-i18n="settings.portfolios.col.name">Название</th>
+                      <th data-sort data-i18n="settings.portfolios.col.count">Инструментов</th>
+                      <th data-sort data-i18n="settings.portfolios.col.sum">Сумма</th>
+                      <th data-sort data-i18n="settings.portfolios.col.risk">Риск</th>
                       <th class="no-sort" style="width:1%;white-space:nowrap;" data-i18n="settings.portfolios.col.actions">Действия</th>
                     </tr>
                   </thead>
@@ -922,17 +922,17 @@
               <table>
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th data-i18n="adm.colUsername">Имя пользователя</th>
-                    <th data-i18n="adm.colPortfolios">Портфелей</th>
-                    <th data-i18n="adm.colCreated">Дата регистрации</th>
-                    <th>Последний вход</th>
-                    <th>Автосинк</th>
-                    <th>TG</th>
-                    <th>Купоны</th>
-                    <th>Шеринг</th>
-                    <th data-i18n="adm.colRole">Роль</th>
-                    <th>Pro</th>
+                    <th data-sort>ID</th>
+                    <th data-sort data-i18n="adm.colUsername">Имя пользователя</th>
+                    <th data-sort data-i18n="adm.colPortfolios">Портфелей</th>
+                    <th data-sort data-i18n="adm.colCreated">Дата регистрации</th>
+                    <th data-sort>Последний вход</th>
+                    <th data-sort>Автосинк</th>
+                    <th data-sort>TG</th>
+                    <th data-sort>Купоны</th>
+                    <th data-sort>Шеринг</th>
+                    <th data-sort data-i18n="adm.colRole">Роль</th>
+                    <th data-sort>Pro</th>
                     <th class="no-sort" data-i18n="tbl.actions">Действия</th>
                   </tr>
                 </thead>
@@ -953,14 +953,14 @@
               <table>
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th>Админ</th>
-                    <th>Действие</th>
-                    <th>Тип цели</th>
-                    <th>Цель ID</th>
-                    <th>Детали</th>
-                    <th>IP</th>
-                    <th>Время</th>
+                    <th data-sort>ID</th>
+                    <th data-sort>Админ</th>
+                    <th data-sort>Действие</th>
+                    <th data-sort>Тип цели</th>
+                    <th data-sort>Цель ID</th>
+                    <th data-sort>Детали</th>
+                    <th data-sort>IP</th>
+                    <th data-sort>Время</th>
                   </tr>
                 </thead>
                 <tbody id="adm-audit-body">
@@ -982,12 +982,12 @@
               <table>
                 <thead>
                   <tr>
-                    <th>ID</th>
-                    <th data-i18n="tbl.name">Название</th>
-                    <th data-i18n="adm.colOwner">Владелец</th>
-                    <th data-i18n="adm.colCount">Инструментов</th>
-                    <th data-i18n="adm.colSharing">Шеринг</th>
-                    <th data-i18n="adm.colCreated">Создан</th>
+                    <th data-sort>ID</th>
+                    <th data-sort data-i18n="tbl.name">Название</th>
+                    <th data-sort data-i18n="adm.colOwner">Владелец</th>
+                    <th data-sort data-i18n="adm.colCount">Инструментов</th>
+                    <th data-sort data-i18n="adm.colSharing">Шеринг</th>
+                    <th data-sort data-i18n="adm.colCreated">Создан</th>
                     <th class="no-sort" data-i18n="tbl.actions">Действия</th>
                   </tr>
                 </thead>
@@ -1028,10 +1028,10 @@
               <table>
                 <thead>
                   <tr>
-                    <th>Файл</th>
-                    <th>Размер</th>
-                    <th>Дата (UTC)</th>
-                    <th>Тип</th>
+                    <th data-sort>Файл</th>
+                    <th data-sort>Размер</th>
+                    <th data-sort>Дата (UTC)</th>
+                    <th data-sort>Тип</th>
                     <th class="no-sort">Действия</th>
                   </tr>
                 </thead>
@@ -1092,7 +1092,7 @@
           <div style="overflow-x:auto;">
             <table class="data-table" style="width:100%;font-size:12px;">
               <thead><tr>
-                <th>Дата</th><th>Юзер</th><th>План</th><th>Сумма</th><th>Чек выбит</th>
+                <th data-sort>Дата</th><th data-sort>Юзер</th><th data-sort>План</th><th data-sort>Сумма</th><th data-sort>Чек выбит</th>
               </tr></thead>
               <tbody id="adm-payments-body"></tbody>
             </table>
@@ -1112,7 +1112,7 @@
           <div id="adm-mail-in-note" style="display:none;padding:8px 16px 0;font-size:12px;color:var(--text-muted);line-height:1.5;"></div>
           <div style="overflow-x:auto;" id="adm-mail-in-list">
             <table class="data-table" style="width:100%;font-size:12px;">
-              <thead><tr><th>Дата</th><th>От кого</th><th style="text-align:left;">Тема</th><th></th></tr></thead>
+              <thead><tr><th data-sort>Дата</th><th data-sort>От кого</th><th data-sort style="text-align:left;">Тема</th><th class="no-sort"></th></tr></thead>
               <tbody id="adm-mail-in-body"></tbody>
             </table>
           </div>
@@ -1132,7 +1132,7 @@
           <div id="adm-mail-out-note" style="display:none;padding:8px 16px 0;font-size:12px;color:var(--text-muted);line-height:1.5;"></div>
           <div style="overflow-x:auto;" id="adm-mail-out-list">
             <table class="data-table" style="width:100%;font-size:12px;">
-              <thead><tr><th>Дата</th><th>Кому</th><th style="text-align:left;">Тема</th><th></th></tr></thead>
+              <thead><tr><th data-sort>Дата</th><th data-sort>Кому</th><th data-sort style="text-align:left;">Тема</th><th class="no-sort"></th></tr></thead>
               <tbody id="adm-mail-out-body"></tbody>
             </table>
           </div>
@@ -1151,7 +1151,7 @@
           <div style="overflow-x:auto;">
             <table class="data-table" style="width:100%;font-size:12px;">
               <thead><tr>
-                <th>Дата</th><th>Пользователь</th><th>Связь</th><th style="min-width:260px;">Сообщение</th><th>Обработано</th>
+                <th data-sort>Дата</th><th data-sort>Пользователь</th><th data-sort>Связь</th><th data-sort style="min-width:260px;">Сообщение</th><th data-sort>Обработано</th>
               </tr></thead>
               <tbody id="adm-support-body"></tbody>
             </table>
@@ -1676,7 +1676,7 @@
               <p style="font-size:12px;color:var(--text-muted)">Для покупки и продажи введите общую сумму сделки с НКД; комиссию запишите отдельно. Для купона и амортизации — общую фактически полученную сумму. Рыночная оценка MOEX обновляется независимо от операций.</p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button class="btn btn-secondary" onclick="manualLoadPayments()">Выплаты по графику MOEX</button><button class="btn btn-secondary" onclick="manualUndo()">Отменить последнюю операцию</button><button class="btn btn-secondary" onclick="manualExport()">Экспорт операций CSV</button></div>
               <div id="ma-payments"></div>
-              <div class="table-wrap" style="max-height:280px;overflow:auto"><table><thead><tr><th>Дата</th><th>Операция</th><th>Бумага</th><th>Сумма, ₽</th><th>Количество</th><th>Источник</th></tr></thead><tbody id="ma-history"></tbody></table></div>
+              <div class="table-wrap" style="max-height:280px;overflow:auto"><table><thead><tr><th data-sort>Дата</th><th data-sort>Операция</th><th data-sort>Бумага</th><th data-sort>Сумма, ₽</th><th data-sort>Количество</th><th data-sort>Источник</th></tr></thead><tbody id="ma-history"></tbody></table></div>
             </div>
             <p id="ma-message" role="status" style="color:var(--red-600)"></p>
           </div>
@@ -1686,7 +1686,7 @@
 
     <!-- __SHARE_INJECT__ -->
     <script src="/static/translations.js?v=151"></script>
-    <script src="/static/app.js?v=152"></script>
+    <script src="/static/app.js?v=153"></script>
     <script src="/static/accounting.js?v=151"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

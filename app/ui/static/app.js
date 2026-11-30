@@ -532,6 +532,91 @@
         });
       }
 
+      // ── Сортировка по заголовкам для служебных таблиц ──────────────
+      // Заголовок с data-sort сортирует строки своей таблицы по клику.
+      // Значение берётся из data-sort-value (если задано), иначе из текста
+      // ячейки; числа (₽, %, пробелы, десятичная запятая) и даты
+      // сравниваются как числа и даты, а не как строки.
+      function _cellSortValue(td) {
+        if (!td) return '';
+        if (td.dataset.sortValue !== undefined) return td.dataset.sortValue;
+        return (td.textContent || '').trim();
+      }
+      function _parseSortable(raw) {
+        const s = String(raw == null ? '' : raw).trim();
+        if (!s || s === '—' || s === '-') return null;
+        let m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{1,2}):(\d{2}))?/);
+        if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0));
+        m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})(?:[,\s]+(\d{1,2}):(\d{2}))?/);
+        if (m) {
+          const y = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+          return Date.UTC(y, +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0));
+        }
+        m = s.match(/^(\d{1,2})\.(\d{1,2})$/);   // «30.11» в списке писем
+        if (m) return (+m[2]) * 100 + (+m[1]);
+        const num = s.replace(/[\s\u00a0]/g, '').replace(/[₽%]/g, '').replace(/,/g, '.');
+        if (/^-?\d+(?:\.\d+)?$/.test(num)) return Number(num);
+        return null;
+      }
+      function _applyColumnSort(th, dir) {
+        const table = th.closest('table');
+        const tbody = table && table.tBodies[0];
+        if (!tbody) return;
+        const headers = Array.from(th.parentNode.children).filter(h => h.tagName === 'TH');
+        const idx = headers.indexOf(th);
+        if (idx < 0) return;
+        const rows = Array.from(tbody.rows).filter(r => !r.querySelector('td[colspan]'));
+        if (rows.length < 2) return;
+        const keyed = rows.map((r, i) => ({ r, i, v: _cellSortValue(r.cells[idx]) }));
+        keyed.sort((a, b) => {
+          const pa = _parseSortable(a.v), pb = _parseSortable(b.v);
+          let c;
+          if (pa !== null && pb !== null) c = pa - pb;
+          else if (pa !== null) c = -1;          // значения выше прочерков
+          else if (pb !== null) c = 1;
+          else c = String(a.v).localeCompare(String(b.v), 'ru');
+          if (c === 0) c = a.i - b.i;            // устойчивый порядок
+          return dir === 'desc' ? -c : c;
+        });
+        const frag = document.createDocumentFragment();
+        keyed.forEach(k => frag.appendChild(k.r));
+        tbody.appendChild(frag);
+        headers.forEach(h => {
+          const old = h.querySelector('.gn-sort-arrow');
+          if (old) old.remove();
+          h.removeAttribute('aria-sort');
+        });
+        const arrow = document.createElement('span');
+        arrow.className = 'gn-sort-arrow';
+        arrow.style.cssText = 'margin-left:4px;font-style:normal;opacity:.7;';
+        arrow.textContent = dir === 'asc' ? '↑' : '↓';
+        th.appendChild(arrow);
+        th.setAttribute('aria-sort', dir === 'asc' ? 'ascending' : 'descending');
+      }
+      document.addEventListener('click', (ev) => {
+        const target = ev.target;
+        const th = target && target.closest ? target.closest('th[data-sort]') : null;
+        if (!th || th.classList.contains('no-sort')) return;
+        if (target.closest('button, a, input, select, .th-info')) return;
+        const dir = th.dataset.sortDir === 'asc' ? 'desc' : 'asc';
+        const table = th.closest('table');
+        if (table) {
+          table.querySelectorAll('th[data-sort]').forEach(h => { if (h !== th) delete h.dataset.sortDir; });
+        }
+        th.dataset.sortDir = dir;
+        _applyColumnSort(th, dir);
+      }, true);
+      function _initColumnSort() {
+        document.querySelectorAll('th[data-sort]').forEach(th => {
+          if (th.classList.contains('no-sort') || th.dataset.sortReady) return;
+          th.dataset.sortReady = '1';
+          th.style.cursor = 'pointer';
+          if (!th.title) th.title = 'Сортировать по этому столбцу';
+        });
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', _initColumnSort);
+      else _initColumnSort();
+
       // ── RECALC ───────────────────────────────────────────────────
       function recalculateWeights(rows) {
         const total = rows.reduce((s, r) => s + Number(r.current_value || 0), 0);
@@ -7115,8 +7200,10 @@
           const delBtn = _mailEl('button', 'Удалить', 'height:24px;font-size:11px;padding:0 8px;'); delBtn.className = 'btn btn-secondary';
           delBtn.onclick = (ev) => { ev.stopPropagation(); adminMailDelete(m.id, dir); };
           tdAct.appendChild(delBtn);
+          const tdMailDate = _mailEl('td', _mailDate(m.date), 'white-space:nowrap;');
+          tdMailDate.dataset.sortValue = m.date || '';
           tr.append(
-            _mailEl('td', _mailDate(m.date), 'white-space:nowrap;'),
+            tdMailDate,
             _mailEl('td', dir === 'in' ? m.from_addr : m.to_addr, 'max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'),
             tdSubj,
             tdAct,
@@ -7378,6 +7465,7 @@
             tdDate.textContent = u.created_at ? u.created_at.substring(0, 10) : '—';
 
             const tdLastLogin = document.createElement('td');
+            tdLastLogin.dataset.sortValue = u.last_login || '';
             if (u.last_login) {
               const d = new Date(u.last_login);
               const daysAgo = Math.floor((Date.now() - d.getTime()) / 86400000);
@@ -7666,6 +7754,7 @@
             const tdSize = document.createElement('td');
             tdSize.style.cssText = 'font-size:11px;color:var(--text-secondary);';
             tdSize.textContent = sizeKb;
+            tdSize.dataset.sortValue = String(b.size);
 
             const tdDate = document.createElement('td');
             tdDate.style.cssText = 'font-size:11px;color:var(--text-secondary);white-space:nowrap;';
