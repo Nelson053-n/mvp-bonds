@@ -18,7 +18,7 @@ from html import escape as e
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from app.exceptions import MOEXError
+from app.exceptions import PriceNotFoundError
 from app.models import BondSnapshot
 from app.services.moex_service import moex_service
 
@@ -700,18 +700,35 @@ async def _ofz_review_number(secid: str) -> str | None:
     return num if any(s["number"] == num for s in await _selection()) else None
 
 
+class _BondUpstreamError(Exception):
+    """MOEX недоступен (сеть/таймаут/5xx/битый JSON) — это не «бумаги нет»."""
+
+    def __init__(self, secid: str) -> None:
+        self.secid = secid
+        super().__init__(secid)
+
+
 async def _build_bond_page(secid: str) -> str | None:
-    """Fetch + render one bond page. None means "no such bond" (404)."""
+    """Fetch + render one bond page.
+
+    None means "no such bond" (настоящий 404). Сбой upstream поднимает
+    _BondUpstreamError, чтобы вызывающий ответил 503, а не ложным 404.
+    """
     try:
         snapshot = await moex_service.get_bond_snapshot(secid, rating_optional=True)
-    except MOEXError:
+    except PriceNotFoundError:
+        # Бумаги на торговом эндпоинте нет: погашена, внебиржевая или снята
+        # с торгов. Это настоящий 404; negative-кэш защищает MOEX от мусорных
+        # обходов ботами.
         if len(_notfound_cache) > 2000:
             _notfound_cache.clear()
         _notfound_cache[secid] = time.time()
         return None
     except Exception as exc:
-        logger.warning("bond_page: snapshot failed for %s: %s", secid, exc)
-        return None
+        # DataFetchError (сеть/таймаут/5xx/битый JSON) и любые прочие сбои —
+        # недоступность upstream, а не отсутствие бумаги. Не кэшируем отказ.
+        logger.warning("bond_page: upstream failed for %s: %s", secid, exc)
+        raise _BondUpstreamError(secid) from exc
 
     all_bonds = await _catalog_bonds()
     me = next((b for b in all_bonds if b["ticker"] == secid), None)
@@ -761,12 +778,19 @@ async def bond_page(secid: str) -> HTMLResponse:
             if fresh and time.time() - fresh[1] < _PAGE_TTL:
                 return HTMLResponse(fresh[0], headers=_PUBLIC_CACHE)
             html = await _build_bond_page(secid)
+    except _BondUpstreamError:
+        # MOEX недоступен: это НЕ «бумаги нет». Не засоряем negative-кэш и не
+        # отдаём 404; недавняя копия честнее ошибки, иначе 503 без кэша.
+        if cached and time.time() - cached[1] < _PAGE_STALE_TTL:
+            return HTMLResponse(cached[0], headers=_PUBLIC_CACHE)
+        return _render_503()
     finally:
         if not lock.locked() and len(_page_locks) > _PAGE_CACHE_MAX:
             _page_locks.pop(secid, None)
 
     if html is None:
-        # Бумаги нет — но если под рукой есть недавняя копия, она честнее 404.
+        # Бумаги действительно нет — но если под рукой есть недавняя копия,
+        # она честнее 404.
         if cached and time.time() - cached[1] < _PAGE_STALE_TTL:
             return HTMLResponse(cached[0], headers=_PUBLIC_CACHE)
         return _render_404()
@@ -784,6 +808,20 @@ def _render_404() -> HTMLResponse:
                        "Облигация не найдена или не торгуется на MOEX.",
                        _BASE_URL + "/bond", [], body)
     return HTMLResponse(html, status_code=404, headers={"Cache-Control": "no-store"})
+
+
+def _render_503() -> HTMLResponse:
+    body = """
+<nav class="crumbs"><a href="/">Главная</a> / <a href="/bond">Облигации</a></nav>
+<h1>Мосбиржа временно недоступна</h1>
+<p>Не удалось получить данные о бумаге — это временный сбой на стороне биржи, а не отсутствие облигации. Обновите страницу через минуту.</p>
+<p><a href="/bond">Каталог облигаций →</a></p>
+"""
+    html = _page_shell("Мосбиржа временно недоступна | Bond AI",
+                       "Временный сбой получения данных с MOEX.",
+                       _BASE_URL + "/bond", [], body)
+    return HTMLResponse(html, status_code=503,
+                        headers={"Cache-Control": "no-store", "Retry-After": "60"})
 
 
 # Shared centred-card layout for error pages, rendered through the common shell

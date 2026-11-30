@@ -8,7 +8,7 @@ import pytest
 
 from app.api import bond_pages, bonds
 from app.config import settings
-from app.exceptions import PriceNotFoundError
+from app.exceptions import DataFetchError, PriceNotFoundError
 from app.models import BondSnapshot
 from app.services.moex_service import moex_service
 
@@ -168,6 +168,60 @@ async def test_bond_page_unknown_404(client, monkeypatch):
     assert "не найдена" in resp.text
     # negative-cached
     assert bond_pages._notfound_cache.get("RU000A0000XX")
+
+
+async def test_bond_page_upstream_failure_is_503_not_404(client, monkeypatch):
+    """Сбой MOEX — это 503, а не ложный 404, и без negative-кэша."""
+    async def fake_snapshot(secid, **kwargs):
+        raise DataFetchError(secid, "HTTP 502")
+
+    monkeypatch.setattr(moex_service, "get_bond_snapshot", fake_snapshot)
+    resp = await client.get("/bond/SU26238RMFS4")
+    assert resp.status_code == 503
+    assert resp.headers["cache-control"] == "no-store"
+    assert resp.headers["retry-after"] == "60"
+    assert "временно недоступна" in resp.text
+    # реальная бумага не должна попасть в negative-кэш из-за сбоя upstream
+    assert not bond_pages._notfound_cache.get("SU26238RMFS4")
+
+
+async def test_bond_page_upstream_failure_not_cached_retry_succeeds(client, monkeypatch):
+    """После 503 повторный запрос не блокируется negative-кэшем."""
+    calls = {"n": 0}
+
+    async def flaky(secid, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise DataFetchError(secid, "timeout")
+        return _make_snapshot()
+
+    monkeypatch.setattr(moex_service, "get_bond_snapshot", flaky)
+    r1 = await client.get("/bond/SU26238RMFS4")
+    assert r1.status_code == 503
+    r2 = await client.get("/bond/SU26238RMFS4")
+    assert r2.status_code == 200
+    assert "ОФЗ 26238" in r2.text
+
+
+async def test_bond_page_upstream_failure_serves_stale(client, monkeypatch):
+    """При сбое upstream недавняя копия страницы честнее ошибки."""
+    async def ok(secid, **kwargs):
+        return _make_snapshot()
+
+    monkeypatch.setattr(moex_service, "get_bond_snapshot", ok)
+    assert (await client.get("/bond/SU26238RMFS4")).status_code == 200
+
+    async def down(secid, **kwargs):
+        raise DataFetchError(secid, "HTTP 502")
+
+    monkeypatch.setattr(moex_service, "get_bond_snapshot", down)
+    secid = "SU26238RMFS4"
+    html, ts = bond_pages._page_cache[secid]
+    # протухшая для fresh-TTL, но ещё в пределах stale-окна
+    bond_pages._page_cache[secid] = (html, ts - bond_pages._PAGE_TTL - 1)
+    resp = await client.get("/bond/SU26238RMFS4")
+    assert resp.status_code == 200
+    assert "ОФЗ 26238" in resp.text
 
 
 async def test_bond_page_invalid_secid_404(client):
