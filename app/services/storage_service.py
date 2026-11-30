@@ -24,6 +24,10 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
         conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA foreign_keys = ON")
+        # bcrypt вынесен в пул потоков (perf/bcrypt-threadpool): записи в БД
+        # теперь могут идти из нескольких рабочих потоков. Без busy_timeout
+        # второй писатель получал бы SQLITE_BUSY мгновенно; ждём снятия блокировки.
+        conn.execute("PRAGMA busy_timeout = 5000")
         return conn
 
     def checkpoint(self) -> None:

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -86,7 +87,7 @@ async def register(payload: RegisterInput, request: Request, response: Response)
             detail="Слишком много регистраций. Попробуйте позже",
         )
     try:
-        result = auth_service.register(payload.username, payload.password)
+        result = await run_in_threadpool(auth_service.register, payload.username, payload.password)
         _set_session_cookie(response, request, result["access_token"])
         return result
     except AuthError as e:
@@ -100,7 +101,7 @@ async def register(payload: RegisterInput, request: Request, response: Response)
 async def login(payload: LoginInput, request: Request, response: Response) -> dict:
     """Login with username and password."""
     client_ip = request.client.host if request.client else ""
-    result = auth_service.login(payload.username, payload.password, client_ip)
+    result = await run_in_threadpool(auth_service.login, payload.username, payload.password, client_ip)
     if result is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -235,8 +236,9 @@ async def change_password(
     Смена пароля отзывает все выданные токены (token_version), поэтому
     возвращаем новый — иначе пользователя выкинуло бы из его же сессии.
     """
-    ok = auth_service.change_password(
-        current_user["sub"], payload.old_password, payload.new_password
+    ok = await run_in_threadpool(
+        auth_service.change_password,
+        current_user["sub"], payload.old_password, payload.new_password,
     )
     if not ok:
         raise HTTPException(
@@ -420,7 +422,8 @@ async def reset_password(payload: ResetPasswordInput, request: Request) -> None:
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Слишком много попыток. Попробуйте позже",
         )
-    ok = auth_service.confirm_password_reset(
+    ok = await run_in_threadpool(
+        auth_service.confirm_password_reset,
         payload.username.strip(), payload.code, payload.new_password, client_ip)
     if ok:
         return None
