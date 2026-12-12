@@ -172,6 +172,13 @@ class PortfolioService:
             _, purchase_price = await self._fetch_snapshot_and_price(
                 ticker, validation.instrument_type, payload.purchase_price
             )
+        except PriceNotFoundError as exc:
+            logger.info("MOEX quote unavailable on add for %s", ticker)
+            raise ValidationError(
+                "Нет котировки",
+                "Мосбиржа не предоставила цену. Проверьте тикер и статус торгов или повторите позже. "
+                "Для внебиржевой бумаги выберите ручной ввод. Позиция не добавлена.",
+            ) from exc
         except Exception:
             logger.exception("Failed to fetch market data for %s", ticker)
             raise
