@@ -316,6 +316,17 @@
           </div>
         </div>
 
+        <form id="yield-limits" hidden>
+          <details class="card" style="padding:12px">
+            <summary style="cursor:pointer">Пороги предупреждений о доходности MOEX</summary>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0">
+              <label>Повышенная от, % <input type="number" required min="0.01" step="0.01" max="10000" value="40" style="width:80px"></label>
+              <label>Высокая от, % <input type="number" required min="0.01" step="0.01" max="10000" value="60" style="width:80px"></label>
+              <label>Экстремальная выше, % <input type="number" required min="0.01" step="0.01" max="10000" value="100" style="width:80px"></label>
+              <button class="btn btn-secondary" type="submit">Применить</button><button type="reset">Вернуть 40 / 60 / 100</button>
+            </div><output role="status"></output>
+          </details>
+        </form>
         <details class="card" id="issuer-groups" style="display:none;padding:16px">
           <summary>Связанные эмитенты и концентрация</summary>
           <p>Введите одинаковое название для связанных эмитентов. Расчёт по стоимости оценённых облигаций. Без ID MOEX выпуск считается отдельно. Группы действуют до обновления аналитики.</p>
@@ -1730,7 +1741,8 @@
     <script src="/static/translations.js?v=151"></script>
     <script src="/static/cashflow.js?v=154"></script>
     <script src="/static/issuer-groups.js?v=170"></script>
-    <script src="/static/app.js?v=171"></script>
+    <script src="/static/yield-alerts.js?v=172"></script>
+    <script src="/static/app.js?v=172"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

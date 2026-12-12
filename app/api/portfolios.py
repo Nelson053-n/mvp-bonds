@@ -637,7 +637,9 @@ async def _calendar_response(rows, ids, calendar, exchange, user):
         raise HTTPException(429, 'Повторите уточнение через минуту')
     data = await _build_analytics_extra(rows, ids)
     if calendar:
-        from app.services.risk_signals import issuer_exposures
+        from datetime import date
+        from app.services.risk_signals import issuer_exposures, yield_groups
+        data['yield_groups'] = yield_groups(rows, date.today())
         data['issuer_exposures'] = issuer_exposures(rows)
     if not exchange:
         return _with_calendar(data, rows, calendar, ids)

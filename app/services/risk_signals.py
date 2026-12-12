@@ -23,6 +23,38 @@ def issuer_exposures(rows):
     return dict(total=total, issuers=sorted(groups.values(), key=lambda g: -g['value']))
 
 
+def yield_groups(rows, today: date):
+    """Group only by MOEX issuer ID, otherwise keep separate securities."""
+    labels = {'3592': 'Полипласт', '7010': 'Балтийский лизинг', '12393': 'ГЛОРАКС'}
+    groups = {}
+    total = 0.0
+    for row in rows:
+        if (row.type != 'bond' or not row.quantity or row.quantity <= 0
+                or getattr(row, 'no_market_data', False)):
+            continue
+        value = max(0, row.current_value or 0)
+        total += value
+        issuer = getattr(row, 'emitter_id', None)
+        key = ('issuer', issuer) if issuer else ('ticker', row.ticker)
+        group = groups.setdefault(key, dict(name=labels.get(issuer) or getattr(row, 'name', '') or row.ticker,
+                                            value=0, issues={}))
+        group['value'] += value
+        y = getattr(row, 'market_yield', None)
+        if y is None or y <= 0:
+            continue
+        price, nominal = getattr(row, 'current_price', None), getattr(row, 'nominal', None)
+        discount = round(100 * (1 - price / nominal), 2) if price and nominal and nominal > 0 else None
+        def upcoming(field):
+            day = getattr(row, field, None)
+            return day.isoformat() if day and day >= today else None
+        group['issues'][row.ticker] = dict(ticker=row.ticker, name=getattr(row, 'name', '') or row.ticker,
+            yield_pct=y, discount=discount, coupon=upcoming('next_coupon_date'),
+            maturity=upcoming('maturity_date'), offer=upcoming('offer_date'))
+    return dict(date=today.isoformat(), total=round(total, 2), groups=[
+        dict(name=g['name'], value=round(g['value'], 2), issues=list(g['issues'].values()))
+        for g in groups.values() if g['issues']])
+
+
 def risk_signals(rows, today: date):
     buckets = defaultdict(float)
     issuers = defaultdict(float)
@@ -51,7 +83,9 @@ def risk_signals(rows, today: date):
             add('coupon_unknown', key, f'{key}: не подтверждена сумма ближайшего плавающего купона')
         y = getattr(row, 'market_yield', None)
         if y is not None and y >= 40:
-            add('yield_warning', key, f'{key}: доходность MOEX {y:.2f}% при пороге 40%; проверьте условия оферты и кредитный риск')
+            offer = getattr(row, 'offer_date', None)
+            hint = ' и условия оферты' if offer and offer >= today else ''
+            add('yield_warning', key, f'{key}: доходность MOEX {y:.2f}%; проверьте кредитный риск{hint}')
         value = row.current_value or 0
         if value > 0:
             total += value
