@@ -439,8 +439,8 @@ class TestFxBondConversion:
                               "2027-02-12", "2026-08-12", 1]],
                 },
                 "marketdata": {
-                    "columns": ["SECID", "BOARDID", "LAST", "LCLOSE", "YIELD"],
-                    "data": [["RU000TEST", "TQCB", None, None, 7.0]],
+                    "columns": ["SECID", "BOARDID", "LAST", "LCLOSE", "YIELD", "DURATION"],
+                    "data": [["RU000TEST", "TQCB", None, None, 7.0, 730]],
                 },
             }
 
@@ -461,6 +461,7 @@ class TestFxBondConversion:
 
         snap = await svc.get_bond_snapshot("RU000TEST")
 
+        assert snap.duration_days == 730
         # nominal = 1000 USD × 73.439 = 73439 (converted)
         assert abs(snap.nominal - 73439.0) < 1.0
         # ACCRUEDINT is already RUB → stays 1139.27, NOT ×73.439 (=83666)

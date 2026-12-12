@@ -225,6 +225,7 @@ class MOEXService:
         # поэтому TTL длинный — иначе фолбэк бьёт по MOEX на каждом обновлении
         # кэша: в портфеле на 232 бумаги 126 идут этим путём.
         self._last_coupon_cache: dict[str, tuple[dict | None, float]] = {}
+        self._emitter_ids: dict[str, str] = {}
         self._is_qual_cache: dict[str, tuple[bool, bool]] = {}  # secid -> (is_qual, is_traded)
         self._fx_rate_cache: dict[str, tuple[float, float]] = {}  # currency -> (rate, timestamp)
         self._bond_snapshot_cache: dict[str, tuple[Any, float]] = {}  # secid -> (snapshot, ts)
@@ -832,6 +833,9 @@ class MOEXService:
         aci = md_row.get("ACCINT")
         if aci is None:
             aci = sec_row.get("ACCRUEDINT")
+        duration = md_row.get('DURATION')
+        if not isinstance(duration, (int, float)) or not 0 < duration < float('inf'):
+            duration = None
         market_yield = md_row.get("YIELD")
         if market_yield is None:
             market_yield = sec_row.get("YIELDATPREVWAPRICE")
@@ -904,6 +908,11 @@ class MOEXService:
             offer_date=offer_date,
             next_coupon_date=next_coupon_date,
             aci=aci_rub,
+            duration_days=duration,
+            close_as_of=None if has_last or has_lclose else self._parse_date(sec_row.get('PREVDATE')),
+            emitter_id=self._emitter_ids.get(secid),
+            session_trades=md_row.get('NUMTRADES') if isinstance(md_row.get('NUMTRADES'), int) else None,
+            market_time=md_row.get('SYSTIME') if isinstance(md_row.get('SYSTIME'), str) else None,
             market_yield=(
                 float(market_yield)
                 if market_yield is not None
@@ -1190,7 +1199,10 @@ class MOEXService:
                     r = dict(zip(cols, row))
                     if r.get("name") == "ISQUALIFIEDINVESTORS":
                         is_qual = str(r.get("value", "0")) == "1"
-                        break
+                    elif r.get('name') == 'EMITTER_ID':
+                        value = str(r.get('value') or '').strip()
+                        if value.isdecimal() and value.strip('0'):
+                            self._emitter_ids[secid] = value
 
             if not isinstance(boards_resp, Exception):
                 boards_resp.raise_for_status()
@@ -1212,6 +1224,7 @@ class MOEXService:
         if len(self._is_qual_cache) >= self.SNAPSHOT_CACHE_MAX * 3:
             logger.debug("is_qual cache overflow (%d), сбрасываю", len(self._is_qual_cache))
             self._is_qual_cache.clear()
+            self._emitter_ids.clear()
         self._is_qual_cache[secid] = (is_qual, is_traded)
         return is_qual, is_traded
 

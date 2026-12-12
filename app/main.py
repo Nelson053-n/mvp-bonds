@@ -76,7 +76,8 @@ _SECURITY_HEADERS = {
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
     "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
     "Content-Security-Policy": (
-        "default-src 'self'; "
+        "default-src 'self'; object-src 'none'; base-uri 'none'; "
+        "form-action 'self' https://test.bondai.ru https://bondai.ru; "
         "script-src 'self' 'unsafe-inline' https://mc.yandex.ru https://mc.yandex.com; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
@@ -752,6 +753,13 @@ async def add_security_headers(request: Request, call_next) -> Response:
     response = await call_next(request)
     for header, value in _SECURITY_HEADERS.items():
         response.headers[header] = value
+    # Only permit the three audited inline blocks from dashboard.html.
+    # Keep legacy attribute handlers separate until they are migrated.
+    if (request.url.path in _PRIVATE_HTML_PAGES or request.scope.get('endpoint') is view_shared_portfolio) and response.status_code == 200:
+        response.headers['Content-Security-Policy'] += (
+            " script-src-elem 'self' https://mc.yandex.ru https://mc.yandex.com "
+            "'sha256-XAEUX7Dohx5e30PwmQJBqUAS2H+/5vnBHMdpBTjmcO4=' 'sha256-ehPVrgdV2GwJCE7DAMSg8aCgaSH3TZmA66nZZv8XrTg=' 'sha256-fx7W2fdFl2rQ7VM53EQ5zmHYX8HlU+bqY8zqGO35EXM=';"
+        )
     return response
 
 

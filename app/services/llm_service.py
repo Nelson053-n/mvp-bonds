@@ -12,6 +12,7 @@ from app.models import (
     InstrumentMetrics,
     ValidationResponse,
 )
+from app.services.portfolio_facts import portfolio_facts
 from app.prompts import SYSTEM_PROMPT, VALIDATION_PROMPT, PORTFOLIO_ANALYSIS_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,7 @@ class LLMService:
             "model": settings.openai_model,
             "messages": [
                 {"role": "system", "content": PORTFOLIO_ANALYSIS_PROMPT},
-                {"role": "user", "content": json.dumps({"holdings": rows}, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(portfolio_facts(rows), allow_nan=False)},
             ],
             "temperature": 0.3,
             "response_format": {"type": "json_object"},

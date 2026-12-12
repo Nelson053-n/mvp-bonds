@@ -106,6 +106,46 @@ def net_contributions(operations: list[dict]) -> float:
     return (s['opening_value_minor'] + s['deposits_minor'] - s['withdrawals_minor']) / 100
 
 
+def journal_xirr(operations, assets_minor, as_of):
+    """Annual money-weighted return in percent, actual/365. None when ambiguous."""
+    from math import exp, expm1, fsum
+    flows = {as_of: assets_minor}
+    for op in operations:
+        try:
+            day = date.fromisoformat(op['event_date'])
+        except (KeyError, ValueError, TypeError):
+            return None
+        if day > as_of:
+            return None
+        sign = {'opening': -1, 'deposit': -1, 'withdraw': 1}.get(op['kind'], 0)
+        if sign:
+            flows[day] = flows.get(day, 0) + sign * op['amount_minor']
+    pairs = sorted((day, value) for day, value in flows.items() if value)
+    if len(pairs) < 2 or pairs[0][1] >= 0 or pairs[-1][1] <= 0:
+        return None
+    # One change of sign guarantees a unique root. Avoid picking arbitrary
+    # returns for a portfolio withdrawn and subsequently funded again.
+    if any(a[1] > 0 > b[1] for a, b in zip(pairs, pairs[1:])):
+        return None
+    start = pairs[0][0]
+    terms = [((day - start).days / 365, value) for day, value in pairs]
+
+    def npv(log_rate):
+        anchor = terms[-1][0] if log_rate < 0 else 0
+        return fsum(value * exp((anchor - years) * log_rate) for years, value in terms)
+
+    low, high = -12., 12.
+    if npv(low) < 0 or npv(high) > 0:
+        return None
+    for _ in range(60):
+        mid = (low + high) / 2
+        if npv(mid) > 0:
+            low = mid
+        else:
+            high = mid
+    return round(expm1(mid) * 100, 6)
+
+
 def summarize(operations: list[dict], rows: list) -> dict:
     state = replay(operations)
     values = {r.id: minor(r.current_value) for r in rows}
@@ -116,6 +156,9 @@ def summarize(operations: list[dict], rows: list) -> dict:
     return {
         'cash': cash / 100, 'securities_value': securities / 100, 'assets': (securities + cash) / 100,
         'result': None if missing else result / 100,
+        'xirr_pct': None if missing else journal_xirr(operations, securities + cash, date.today()),
+        'price_result': None if missing else (result + state['fees_minor'] - sum(
+            p['coupons_minor'] for p in state['positions'].values())) / 100,
         'deposits': state['deposits_minor'] / 100, 'withdrawals': state['withdrawals_minor'] / 100,
         'opening_value': state['opening_value_minor'] / 100,
         'coupons': sum(p['coupons_minor'] for p in state['positions'].values()) / 100,

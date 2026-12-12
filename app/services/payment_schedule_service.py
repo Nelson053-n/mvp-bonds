@@ -10,7 +10,7 @@ from app.services.moex_service import valid_secid
 from app.services.moex_tls import iss_verify
 
 
-async def load_payments(ticker: str) -> list[dict]:
+async def load_payments(ticker: str, *, include_unknown=False) -> list[dict]:
     if not valid_secid(ticker):
         raise ValueError('Некорректный тикер')
     payments = []
@@ -31,7 +31,7 @@ async def load_payments(ticker: str) -> list[dict]:
                 for row in rows:
                     when = row.get(date_field)
                     value = row.get('value')
-                    if when and value is not None:
+                    if when and (value is not None or include_unknown):
                         payments.append({'date': str(when)[:10], 'kind': kind, 'value': value,
                                          'record_date': str(row.get('recorddate') or when)[:10]})
                 cursor = data.get(f'{block}.cursor', {})

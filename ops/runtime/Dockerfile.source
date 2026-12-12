@@ -1,0 +1,15 @@
+# Build with a clean context containing only this file, requirements.txt, app and certs.
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS deps
+RUN apt-get -o APT::Update::Error-Mode=any update && DEBIAN_FRONTEND=noninteractive apt-get -y upgrade && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt && python -m pip check && python -m pip uninstall -y pip && python -c 'import shutil; shutil.rmtree("/usr/local/lib/python3.12/ensurepip")'
+FROM scratch
+COPY --from=deps / /
+ENV PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 MVP_SQLITE_DB_PATH=/data/portfolio.db
+WORKDIR /app
+COPY app ./app
+COPY certs ./certs
+RUN chmod -R u=rwX,go=rX /app
+USER 10001:10001
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

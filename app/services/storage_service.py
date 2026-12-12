@@ -134,7 +134,7 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 15
+    SCHEMA_VERSION = 18
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -184,6 +184,9 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             (13, self._migration_v13),
             (14, self._migration_v14),
             (15, self._migration_v15),
+            (16, self._migration_v16),
+            (17, self._migration_v17),
+            (18, self._migration_v18),
         ]
 
         for version, migrate in migrations:
@@ -194,6 +197,21 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v18(self, conn: sqlite3.Connection) -> None:
+        if 'fx_details' not in {r[1] for r in conn.execute('PRAGMA table_info(manual_operations)')}:
+            conn.execute('ALTER TABLE manual_operations ADD COLUMN fx_details TEXT')
+
+    def _migration_v17(self, conn: sqlite3.Connection) -> None:
+        conn.execute('''CREATE TABLE IF NOT EXISTS otc_forecast (
+            item_id INTEGER NOT NULL REFERENCES portfolio_items(id) ON DELETE CASCADE,
+            due TEXT NOT NULL, coupon TEXT NOT NULL, principal TEXT NOT NULL,
+            PRIMARY KEY(item_id, due))''')
+
+    def _migration_v16(self, conn: sqlite3.Connection) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(manual_operations)")}
+        if "amortization_before" not in columns:
+            conn.execute("ALTER TABLE manual_operations ADD COLUMN amortization_before TEXT")
 
     def _migration_v15(self, conn: sqlite3.Connection) -> None:
         """v15 — attempts у кодов сброса и ящик-источник у писем.

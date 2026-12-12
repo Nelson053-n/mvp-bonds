@@ -286,7 +286,7 @@ async def test_custom_amortization_lowers_price_and_face_and_undo_restores(clien
     r = await client.delete(f'/portfolios/{pid}/accounting/operations/{r.json()["operation_id"]}', headers=auth_headers)
     assert r.status_code == 200, r.text
     item = next(i for i in storage_service.get_items(pid) if i['id'] == iid)
-    assert (item['custom_price'], item['custom_nominal']) == (1000, 1000)
+    assert (item['custom_price'], item['custom_nominal']) == (1000, None)
 
 
 async def test_user_local_tomorrow_is_accepted(client, auth_headers, manual_portfolio):
@@ -301,6 +301,116 @@ async def test_user_local_tomorrow_is_accepted(client, auth_headers, manual_port
     assert r.status_code == 200, r.text
     r = await post(client, auth_headers, pid, 'coupon', '10', iid, event_date=(latest + timedelta(days=1)).isoformat())
     assert r.status_code == 400
+
+
+async def test_amortization_undo_restores_clamped_price_or_keeps_new_valuation(client, auth_headers, manual_portfolio):
+    pid, iid = manual_portfolio
+    await initialize(client, auth_headers, pid)
+    base = f'/portfolios/{pid}/accounting'
+    full = await post(client, auth_headers, pid, 'amortization', '1000', iid)
+    assert full.status_code == 400
+    assert (await client.get(base, headers=auth_headers)).json()['totals']['cash'] == 0
+    for newer_price in (None, 275):
+        assert (await client.post(base + '/valuation', headers=auth_headers,
+                                  json={'item_id': iid, 'price': 300})).status_code == 200
+        amortization = await post(client, auth_headers, pid, 'amortization', '500', iid)
+        assert amortization.status_code == 200
+        assert storage_service.get_items(pid)[0]['custom_price'] == 0
+        if newer_price is not None:
+            assert (await client.post(base + '/valuation', headers=auth_headers,
+                                      json={'item_id': iid, 'price': newer_price})).status_code == 200
+        operation_id = amortization.json()['operation_id']
+        assert (await client.delete(f'{base}/operations/{operation_id}', headers=auth_headers)).status_code == 200
+        item = storage_service.get_items(pid)[0]
+        assert item['custom_price'] == (300 if newer_price is None else newer_price)
+        assert item['custom_nominal'] is None
+        state = (await client.get(base, headers=auth_headers)).json()
+        assert state['totals']['cash'] == 0
+
+
+async def test_buy_new_custom_bond_is_atomic_and_idempotent(client, auth_headers, manual_portfolio):
+    pid, _ = manual_portfolio
+    await initialize(client, auth_headers, pid)
+    base = f'/portfolios/{pid}/accounting'
+    payload = {'request_id': str(uuid4()), 'kind': 'buy', 'event_date': date.today().isoformat(),
+               'amount': '750.50', 'quantity': '2', 'custom_bond': {'name': 'Тестовая внебиржевая', 'nominal': '400'}}
+    assert (await client.post(base + '/operations', json=payload, headers=auth_headers)).status_code == 400
+    assert len(storage_service.get_items(pid)) == 1
+    assert (await post(client, auth_headers, pid, 'deposit', '1000')).status_code == 200
+    response = await client.post(base + '/operations', json=payload, headers=auth_headers)
+    assert response.status_code == 200, response.text
+    duplicate = await client.post(base + '/operations', json=payload, headers=auth_headers)
+    assert duplicate.json() == response.json()
+    items = storage_service.get_items(pid)
+    assert len(items) == 2
+    bond = next(item for item in items if item['custom_name'] == 'Тестовая внебиржевая')
+    assert (bond['quantity'], bond['source'], bond['custom_price'], bond['custom_nominal']) == (2, 'custom', 375.25, 400)
+    assert (await client.get(base, headers=auth_headers)).json()['totals']['cash'] == 249.5
+    operation_id = response.json()['operation_id']
+    assert (await client.delete(f'{base}/operations/{operation_id}', headers=auth_headers)).status_code == 200
+    assert len(storage_service.get_items(pid)) == 1
+    assert (await client.get(base, headers=auth_headers)).json()['totals']['cash'] == 1000
+
+
+async def test_otc_fx(client, auth_headers, manual_portfolio):
+    pid, _ = manual_portfolio
+    await initialize(client, auth_headers, pid)
+    await post(client, auth_headers, pid, 'deposit', '1000')
+    path = f'/portfolios/{pid}/accounting/operations'
+    bond = dict(name='FX', currency='USD', nominal='5', price='4')
+    payload = dict(request_id=str(uuid4()), kind='buy', event_date=date.today().isoformat(),
+                   amount='9', quantity='2', custom_bond=bond)
+    assert (await client.post(path, json=payload, headers=auth_headers)).status_code == 422
+    bond['rate'] = '90.005'
+    for _ in range(2):
+        assert (await client.post(path, json=payload, headers=auth_headers)).status_code == 200
+    ops = [op for op in storage_service.get_account_operations(pid) if op['fx_details']]
+    assert len(ops) == 1 and ops[0]['amount_minor'] == 81005 and 'USD' in ops[0]['fx_details']
+    item = next(i for i in storage_service.get_items(pid) if i.get('custom_name') == 'FX')
+    assert item['custom_nominal'] == 450.025 and item['custom_price'] == 360.02
+
+
+async def test_otc_plan(client, auth_headers, manual_portfolio):
+    pid, _ = manual_portfolio
+    await initialize(client, auth_headers, pid)
+    base = f'/portfolios/{pid}/accounting'
+    await post(client, auth_headers, pid, 'deposit', '1000')
+    payload = {'request_id': str(uuid4()), 'kind': 'buy', 'event_date': date.today().isoformat(),
+               'amount': '750.50', 'quantity': '2', 'custom_bond': {'name': 'OTC', 'nominal': '400'}}
+    assert (await client.post(base + '/operations', json=payload, headers=auth_headers)).status_code == 200
+    iid = next(i['id'] for i in storage_service.get_items(pid) if i.get('custom_name') == 'OTC')
+    entry = dict(due=date.today().isoformat(), coupon='10', principal='100')
+    async def save(entries):
+        return (await client.put(base + '/schedule', headers=auth_headers,
+                                 json=dict(item_id=iid, payments=entries))).status_code
+    assert await save([entry]) == 200
+    assert await save([entry, entry]) == 400
+    assert await save([dict(entry, principal='401')]) == 400
+    assert storage_service.otc_forecast([pid])[iid] == [entry]
+    from app.services.cashflow_calendar import monthly
+    from types import SimpleNamespace
+    row = SimpleNamespace(type='bond', quantity=2, ticker='OTC', name='OTC', id=iid, next_coupon_date=None)
+    m = monthly([row], date.today(), storage_service.otc_forecast([pid]))['months'][0]
+    assert m['coupon'] == 2000 and m['maturity'] == 20000
+    assert (await client.get(base, headers=auth_headers)).json()['totals']['cash'] == 249.5
+    assert await save([]) == 200
+    assert iid not in storage_service.otc_forecast([pid])
+
+
+async def test_excel_export(client, auth_headers, manual_portfolio):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    pid, _ = manual_portfolio
+    path = f'/portfolios/{pid}/accounting/export.xlsx'
+    assert (await client.get(path, headers=auth_headers)).status_code == 400
+    await initialize(client, auth_headers, pid)
+    assert (await post(client, auth_headers, pid, 'deposit', '123.45')).status_code == 200
+    r = await client.get(path, headers=auth_headers)
+    assert r.status_code == 200 and r.headers['cache-control'] == 'no-store'
+    book = load_workbook(BytesIO(r.content))
+    assert book.sheetnames == ['Итог', 'Операции', 'Купоны']
+    assert any(row[3] == 123.45 for row in book['Операции'].values)
+    assert book['Купоны'].max_row == 1
 
 
 def test_snapshot_cost_is_net_contributions():

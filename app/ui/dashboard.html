@@ -316,6 +316,29 @@
           </div>
         </div>
 
+        <details class="card" id="issuer-groups" style="display:none;padding:16px">
+          <summary>Связанные эмитенты и концентрация</summary>
+          <p>Введите одинаковое название для связанных эмитентов. Расчёт по стоимости оценённых облигаций. Без ID MOEX выпуск считается отдельно. Группы действуют до обновления аналитики.</p>
+          <label>Порог для группы, % <input type="number" min="1" max="100" value="20" required></label>
+          <div style="display:grid;gap:8px;margin:12px 0;max-height:260px;overflow:auto"></div>
+          <output aria-live="polite"></output>
+        </details>
+        <details class="card" id="cash-plan" style="display:none;padding:16px;min-width:0">
+          <summary class="card-title" style="cursor:pointer">Прогноз выплат по месяцам</summary>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin:16px 0">
+            <label>Период, мес. <select><option>12</option><option>24</option><option>36</option></select></label>
+            <label>Налог на купоны, % <select><option>13</option><option>15</option><option>0</option></select></label>
+            <label>Цель в месяц, ₽ <input type="number" required min="0" max="1000000000" value="0" style="width:110px"></label>
+            <label>Реинвестирование, % годовых <input type="number" min="0" max="100" step="0.01" value="0" required style="width:76px"></label>
+          </div>
+          <button type="button" id="cash-refine" class="btn btn-secondary">Уточнить по графикам MOEX</button>
+          <span id="cash-status" role="status"></span>
+          <output aria-live="polite"></output>
+          <p>Первый месяц — с даты прогноза. Уточнение запрашивает до 60 рублёвых выпусков. Если биржевого графика нет, даты рассчитаны по периоду без поправки на выходные. Выплаты не подтверждают зачисление. Суммы без данных исключены. Амортизации и погашение не входят в доход. Реинвестирование — отдельный сценарий: чистые купоны в конце месяца, ставка после налогов.</p>
+          <div style="overflow:auto;max-height:360px" tabindex="0" role="region" aria-label="Ежемесячные выплаты">
+            <table><thead><tr><th>Месяц</th><th>Купоны</th><th>После налога</th><th>Возврат номинала</th><th>До цели</th><th>Оферты и пропуски</th></tr></thead><tbody></tbody></table>
+          </div>
+        </details>
         <!-- Row: Events + YTM curve (50/50, equal height) -->
         <div class="panel-cols" id="ytm-events-row" style="grid-template-columns:1fr 1fr;display:none;">
           <div class="card" id="events-card">
@@ -1663,18 +1686,37 @@
             </div>
             <div id="ma-active" style="display:none;">
               <p id="ma-totals" style="font-weight:600;line-height:1.7"></p>
+              <details><summary>Сравнить со вкладом</summary>
+                <p>Начальная оценка, пополнения и выводы в даты операций. Эффективная ставка после налогов, капитализация по фактическим дням / 365. Не предложение банка.</p>
+                <label>Годовая ставка, % <input id="ma-benchmark" type="number" required min="0" max="100" step="0.01" placeholder="Ставка"></label>
+                <output id="ma-vs-bank" aria-live="polite"></output>
+              </details>
               <p style="color:var(--text-muted);font-size:12px">Стоимость = бумаги + деньги. Результат учитывает выплаты и выводы. Выплата амортизации не является самостоятельной прибылью. Состав портфеля меняется через операции ниже.</p>
               <form id="ma-operation-form" onsubmit="manualSubmit(event)" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;">
                 <label>Операция<select id="ma-kind" class="input" onchange="manualFormKind()"><option value="deposit">Пополнение</option><option value="withdraw">Вывод</option><option value="buy">Покупка</option><option value="sell">Продажа</option><option value="coupon">Купон</option><option value="amortization">Амортизация</option><option value="redemption">Полное погашение</option><option value="fee">Комиссия</option><option value="valuation">Оценка внебиржевой бумаги</option></select></label>
                 <label>Дата<input id="ma-date" class="input" type="date" required></label>
                 <label>Бумага<select id="ma-item" class="input"></select></label>
+                <label id="ma-new-type-label" style="display:none">Новая бумага<select id="ma-new-type" class="input"><option value="moex">Биржевая</option><option value="custom">Внебиржевая</option></select></label>
                 <label id="ma-ticker-label" style="display:none">Новый тикер<input id="ma-ticker" class="input" maxlength="32" placeholder="RU000…"></label>
+                <label id="ma-currency-label" style="display:none">Валюта покупки<select id="ma-currency" class="input"><option>RUB</option><option>USD</option><option>EUR</option><option>CNY</option></select></label>
+                <label id="ma-rate-label" style="display:none">Курс, ₽ за единицу<input id="ma-rate" type="number" min="0.000001" max="100000" step="0.000001" class="input">Номинал, оценка и покупка пересчитываются один раз. Далее учёт и график в ₽.</label>
+                <label id="ma-custom-name-label" style="display:none">Название<input id="ma-custom-name" class="input" maxlength="120"></label>
+                <label id="ma-custom-nominal-label" style="display:none">Номинал одной бумаги, ₽<input id="ma-custom-nominal" class="input" type="number" min="0.0001" step="0.0001"></label>
+                <label id="ma-custom-price-label" style="display:none">Оценка одной бумаги, ₽<input id="ma-custom-price" class="input" type="number" min="0" step="0.0001" placeholder="По цене сделки"></label>
                 <label id="ma-quantity-label" style="display:none">Количество<input id="ma-quantity" class="input" type="number" min="0" step="0.000001" value="1"></label>
                 <label><span id="ma-amount-label">Общая сумма, ₽</span><input id="ma-amount" class="input" type="number" min="0" step="0.01" required></label>
                 <button id="ma-submit" class="btn btn-primary">Записать</button>
               </form>
               <p style="font-size:12px;color:var(--text-muted)">Для покупки и продажи введите общую сумму сделки с НКД; комиссию запишите отдельно. Для купона и амортизации — общую фактически полученную сумму. Рыночная оценка MOEX обновляется независимо от операций.</p>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button class="btn btn-secondary" onclick="manualLoadPayments()">Выплаты по графику MOEX</button><button class="btn btn-secondary" onclick="manualUndo()">Отменить последнюю операцию</button><button class="btn btn-secondary" onclick="manualExport()">Экспорт операций CSV</button></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button class="btn btn-secondary" onclick="manualLoadPayments()">Выплаты по графику MOEX</button><button class="btn btn-secondary" onclick="manualUndo()">Отменить последнюю операцию</button><button class="btn btn-secondary" onclick="manualExport()">Экспорт операций CSV</button><button type="button" id="ma-excel" class="btn btn-secondary">Отчёт Excel</button></div>
+              <details id="ma-plan" hidden>
+                <summary>График выплат выбранной внебиржевой бумаги</summary>
+                <label>На одну бумагу: дата; купон, ₽; возврат номинала, ₽. Одна строка на дату.
+                  <textarea class="input" id="ma-plan-lines" rows="5" style="width:100%;height:auto" placeholder="2027-03-01; 25; 100"></textarea>
+                </label>
+                <p>Только для прогноза. Фактические поступления записываются отдельно. Пустой график удаляет прогноз.</p>
+                <button type="button" id="ma-plan-save" class="btn btn-secondary">Сохранить график</button>
+              </details>
               <div id="ma-payments"></div>
               <div class="table-wrap" style="max-height:280px;overflow:auto"><table><thead><tr><th data-sort>Дата</th><th data-sort>Операция</th><th data-sort>Бумага</th><th data-sort>Сумма, ₽</th><th data-sort>Количество</th><th data-sort>Источник</th></tr></thead><tbody id="ma-history"></tbody></table></div>
             </div>
@@ -1686,8 +1728,10 @@
 
     <!-- __SHARE_INJECT__ -->
     <script src="/static/translations.js?v=151"></script>
-    <script src="/static/app.js?v=153"></script>
-    <script src="/static/accounting.js?v=151"></script>
+    <script src="/static/cashflow.js?v=154"></script>
+    <script src="/static/issuer-groups.js?v=170"></script>
+    <script src="/static/app.js?v=171"></script>
+    <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">
       window._ymId = 107693104;

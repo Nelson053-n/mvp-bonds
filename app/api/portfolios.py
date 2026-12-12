@@ -475,53 +475,9 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
     today = date.today()
 
     # 1) Upcoming events (30 days): coupons + maturities + offers
-    events: list[dict] = []
-    horizon = today + timedelta(days=30)
-    for r in rows:
-        if r.type != "bond":
-            continue
-        ticker = r.ticker
-        name = r.name or ticker
-        qty = float(r.quantity or 0)
-        coupon = float(r.coupon or 0)
-        period = int(r.coupon_period or 0)
-        if r.next_coupon_date and period > 0 and coupon > 0 and qty > 0:
-            d = r.next_coupon_date
-            mat = r.maturity_date
-            while d <= horizon:
-                if mat and d >= mat:
-                    break
-                if today <= d <= horizon:
-                    events.append({
-                        "date": d.isoformat(),
-                        "type": "coupon",
-                        "ticker": ticker,
-                        "name": name,
-                        "amount": round(coupon * qty, 2),
-                    })
-                d = d + timedelta(days=period)
-        if r.maturity_date and today <= r.maturity_date <= horizon:
-            cv = float(r.current_value or 0)
-            aci_total = float(r.aci or 0) * qty
-            principal = max(0.0, cv - aci_total)
-            events.append({
-                "date": r.maturity_date.isoformat(),
-                "type": "maturity",
-                "ticker": ticker,
-                "name": name,
-                "amount": round(principal, 2),
-            })
-        for fld in ("offer_date", "buyback_date"):
-            d = getattr(r, fld, None)
-            if d and today <= d <= horizon:
-                events.append({
-                    "date": d.isoformat(),
-                    "type": "offer" if fld == "offer_date" else "buyback",
-                    "ticker": ticker,
-                    "name": name,
-                    "amount": 0.0,
-                })
-    events.sort(key=lambda e: (e["date"], e["type"]))
+    from app.services.cashflow_calendar import forecast
+    plans = storage_service.otc_forecast(portfolio_ids)
+    events = forecast(rows, today, today + timedelta(days=30), plans)
 
     # 2) Anomalies
     anomalies: list[dict] = []
@@ -606,6 +562,9 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
         if ytm_anom:
             anomalies.append(ytm_anom)
 
+    from app.services.risk_signals import risk_signals
+    anomalies.extend(risk_signals(rows, today))
+
     # 3) Realized coupons actually paid out. Summed off the rows, which already
     # carry the per-position figure from whichever source applies: the T-Bank
     # operations journal for synced positions, the MOEX coupon schedule for
@@ -665,15 +624,44 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
     }
 
 
+def _with_calendar(data, rows, enabled, portfolio_ids=()):
+    if enabled:
+        from datetime import date
+        from app.services.cashflow_calendar import monthly
+        data['calendar'] = monthly(rows, date.today(), storage_service.otc_forecast(portfolio_ids))
+    return data
+
+
+async def _calendar_response(rows, ids, calendar, exchange, user):
+    if exchange and not storage_service.check_rate_limit(f"calendar:{user['sub']}", 60, 4):
+        raise HTTPException(429, 'Повторите уточнение через минуту')
+    data = await _build_analytics_extra(rows, ids)
+    if calendar:
+        from app.services.risk_signals import issuer_exposures
+        data['issuer_exposures'] = issuer_exposures(rows)
+    if not exchange:
+        return _with_calendar(data, rows, calendar, ids)
+    from datetime import date, timedelta
+    from app.services.calendar_exchange import exchange_plans
+    from app.services.cashflow_calendar import monthly, forecast
+    start = date.today()
+    plans = storage_service.otc_forecast(ids)
+    published, eligible = await exchange_plans(rows, start)
+    data['calendar'] = monthly(rows, start, plans, published)
+    data['calendar'].update(exchange_count=len(published), eligible=eligible)
+    data['events'] = forecast(rows, start, start + timedelta(days=30), plans, published)
+    return data
+
+
 @router.get("/all/analytics-extra")
-async def get_all_analytics_extra(current_user: dict = Depends(get_current_user)) -> dict:
+async def get_all_analytics_extra(current_user: dict = Depends(get_current_user), calendar: bool = False, exchange: bool = False) -> dict:
     """Aggregated analytics-extra across all user's portfolios."""
     if not user_is_pro(current_user):
         raise HTTPException(status_code=403, detail="Доступно в тарифе Pro")
     user_id = current_user["sub"]
     rows, portfolios_data, _origin = await _collect_all_user_rows(user_id)
     portfolio_ids = [p["id"] for p in portfolios_data]
-    return await _build_analytics_extra(rows, portfolio_ids)
+    return await _calendar_response(rows, portfolio_ids, calendar, exchange, current_user)
 
 
 @router.get("/{portfolio_id}", response_model=PortfolioResponse)
@@ -724,7 +712,9 @@ async def portfolio_ai_analysis(
     holdings = [
         {
             "ticker": _safe_ticker(r.ticker),
-            "name": r.name,
+            "missing": getattr(r, 'no_market_data', False),
+            "duration_days": getattr(r, 'duration_days', None),
+            "floater": getattr(r, 'is_floater', False),
             "type": r.type,
             "value_rub": round(r.current_value or 0, 2),
             "weight_pct": None,  # filled below
@@ -739,7 +729,9 @@ async def portfolio_ai_analysis(
     for h in holdings:
         h["weight_pct"] = round(h["value_rub"] / total * 100, 1)
 
+    from app.services.portfolio_facts import portfolio_facts
     result = await llm_service.analyze_portfolio(holdings)
+    result['facts'] = portfolio_facts(holdings)
     return result
 
 
@@ -982,6 +974,8 @@ async def get_key_rate(current_user: dict = Depends(get_current_user)) -> dict:
 @router.get("/{portfolio_id}/analytics-extra")
 async def get_analytics_extra(
     portfolio_id: int,
+    calendar: bool = False,
+    exchange: bool = False,
     current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Aggregated analytics: anomalies, upcoming events, realized coupons (approx)."""
@@ -989,6 +983,6 @@ async def get_analytics_extra(
     if not user_is_pro(current_user):
         raise HTTPException(status_code=403, detail="Доступно в тарифе Pro")
     rows = await portfolio_service.get_table(portfolio_id)
-    return await _build_analytics_extra(rows, [portfolio_id])
+    return await _calendar_response(rows, [portfolio_id], calendar, exchange, current_user)
 
 

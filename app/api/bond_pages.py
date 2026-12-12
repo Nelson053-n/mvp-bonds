@@ -1191,238 +1191,6 @@ _CATALOG_PER_PAGE = 100
 _CATALOG_CACHE_MAX = 48
 _catalog_pages_cache: dict[str, tuple[str, float]] = {}
 
-# Ключ сортировки в query-параметре -> поле записи выпуска.
-_CATALOG_SORT_FIELDS = {
-    "name": "name", "years": "years", "duration": "duration", "yield": "ytm",
-    "coupon": "coupon", "freq": "freq", "close": "close", "risk": "risk",
-    "listing": "listing", "maturity": "maturity", "offer": "offer",
-}
-
-
-def _catalog_state(request: Request) -> dict:
-    """Разобранное состояние каталога из query-параметров (с ограничениями)."""
-    def _num(name: str, cast, default=None):
-        raw = (request.query_params.get(name) or "").strip().replace(",", ".")
-        if not raw:
-            return default
-        try:
-            return cast(raw)
-        except (TypeError, ValueError):
-            return default
-
-    page = _num("page", int, 1) or 1
-    board = (request.query_params.get("board") or "all").lower()
-    strat = (request.query_params.get("strat") or "").lower()
-    sort = (request.query_params.get("sort") or "").lower()
-    dir_ = (request.query_params.get("dir") or "asc").lower()
-    return {
-        "page": max(1, page),
-        "sort": sort if sort in _CATALOG_SORT_FIELDS else "",
-        "dir": "desc" if dir_ == "desc" else "asc",
-        "board": board if board in ("all", "tqob", "tqcb") else "all",
-        "strat": strat if strat in ("deposit", "balanced", "hy") else "",
-        "q": (request.query_params.get("q") or "").strip()[:64],
-        "ymin": _num("ymin", float),
-        "ymax": _num("ymax", float),
-    }
-
-
-def _catalog_url(state: dict, **overrides) -> str:
-    """URL каталога с учётом состояния; значения по умолчанию опускаются."""
-    merged = {**state, **overrides}
-    pairs: list[tuple[str, str]] = []
-    if merged.get("board") and merged["board"] != "all":
-        pairs.append(("board", merged["board"].upper()))
-    if merged.get("strat"):
-        pairs.append(("strat", merged["strat"]))
-    if merged.get("q"):
-        pairs.append(("q", merged["q"]))
-    if merged.get("ymin") is not None:
-        pairs.append(("ymin", f"{merged['ymin']:g}"))
-    if merged.get("ymax") is not None:
-        pairs.append(("ymax", f"{merged['ymax']:g}"))
-    if merged.get("sort"):
-        pairs.append(("sort", merged["sort"]))
-        pairs.append(("dir", merged.get("dir", "asc")))
-    if merged.get("page", 1) > 1:
-        pairs.append(("page", str(merged["page"])))
-    return "/bond" + (("?" + "&".join(f"{k}={quote(str(v))}" for k, v in pairs)) if pairs else "")
-
-
-def _catalog_arrow(state: dict, field: str) -> str:
-    if state["sort"] != field:
-        return ""
-    return "▲" if state["dir"] == "asc" else "▼"
-
-
-def _catalog_sort_th(state: dict, num: int, field: str, label: str, title: str = "",
-                     extra: str = "") -> str:
-    """Заголовок-ссылка: сортировка работает и без JavaScript, и при пагинации."""
-    nxt = "desc" if (state["sort"] == field and state["dir"] == "asc") else "asc"
-    href = e(_catalog_url(state, sort=field, dir=nxt, page=1))
-    aria = ""
-    if state["sort"] == field:
-        aria = ' aria-sort="%s"' % ("ascending" if state["dir"] == "asc" else "descending")
-    t = f' title="{e(title)}"' if title else ""
-    arrow = f'<span class="dir">{_catalog_arrow(state, field)}</span>'
-    return (f'<th data-col="{num}"{t}{extra}{aria}>'
-            f'<a class="th-sort" href="{href}" rel="nofollow">{label}{arrow}</a></th>')
-
-
-def _catalog_pager(state: dict, page: int, pages: int, total: int) -> str:
-    """Постраничная навигация: ссылки, работают без JavaScript."""
-    if pages <= 1:
-        return ""
-    parts = ['<nav class="cat-pager" aria-label="Страницы каталога">',
-             f'<span class="pg-info">Страница {page} из {pages}</span>']
-    if page > 1:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}" rel="first">« Первая</a>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page - 1))}" rel="prev">‹ Назад</a>')
-    lo = max(1, page - 2)
-    hi = min(pages, page + 2)
-    if lo > 1:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}">1</a>')
-        if lo > 2:
-            parts.append('<span class="pg-gap">…</span>')
-    for n in range(lo, hi + 1):
-        if n == page:
-            parts.append(f'<span class="pg-btn active" aria-current="page">{n}</span>')
-        else:
-            parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=n))}">{n}</a>')
-    if hi < pages:
-        if hi < pages - 1:
-            parts.append('<span class="pg-gap">…</span>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}">{pages}</a>')
-    if page < pages:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page + 1))}" rel="next">Вперёд ›</a>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}" rel="last">Последняя »</a>')
-    parts.append(f'<span class="pg-total">всего {total}</span></nav>')
-    return "".join(parts)
-
-
-_CATALOG_PER_PAGE = 100
-_CATALOG_CACHE_MAX = 48
-_catalog_pages_cache: dict[str, tuple[str, float]] = {}
-
-# Порог «проблемной» бумаги: цена заметно ниже номинала или доходность,
-# которая получается только если эмитент расплатится. Такие значения нельзя
-# показывать без пометки — их легко принять за ожидаемый доход.
-_DISTRESS_PRICE_PCT = 60.0
-_DISTRESS_YIELD_PCT = 100.0
-
-# Ключ сортировки в query-параметре -> поле записи выпуска.
-_CATALOG_SORT_FIELDS = {
-    "name": "name", "years": "years", "duration": "duration", "yield": "ytm",
-    "coupon": "coupon", "freq": "freq", "close": "close", "risk": "risk",
-    "listing": "listing", "maturity": "maturity", "offer": "offer",
-}
-
-
-def _catalog_state(request: Request) -> dict:
-    """Разобранное состояние каталога из query-параметров (с ограничениями)."""
-    def _num(name: str, cast, default=None):
-        raw = (request.query_params.get(name) or "").strip().replace(",", ".")
-        if not raw:
-            return default
-        try:
-            return cast(raw)
-        except (TypeError, ValueError):
-            return default
-
-    page = _num("page", int, 1) or 1
-    board = (request.query_params.get("board") or "all").lower()
-    strat = (request.query_params.get("strat") or "").lower()
-    sort = (request.query_params.get("sort") or "").lower()
-    dir_ = (request.query_params.get("dir") or "asc").lower()
-    return {
-        "page": max(1, page),
-        "sort": sort if sort in _CATALOG_SORT_FIELDS else "",
-        "dir": "desc" if dir_ == "desc" else "asc",
-        "board": board if board in ("all", "tqob", "tqcb") else "all",
-        "strat": strat if strat in ("deposit", "balanced", "hy") else "",
-        "q": (request.query_params.get("q") or "").strip()[:64],
-        "ymin": _num("ymin", float),
-        "ymax": _num("ymax", float),
-    }
-
-
-def _catalog_url(state: dict, **overrides) -> str:
-    """URL каталога с учётом состояния; значения по умолчанию опускаются."""
-    merged = {**state, **overrides}
-    pairs: list[tuple[str, str]] = []
-    if merged.get("board") and merged["board"] != "all":
-        pairs.append(("board", merged["board"].upper()))
-    if merged.get("strat"):
-        pairs.append(("strat", merged["strat"]))
-    if merged.get("q"):
-        pairs.append(("q", merged["q"]))
-    if merged.get("ymin") is not None:
-        pairs.append(("ymin", f"{merged['ymin']:g}"))
-    if merged.get("ymax") is not None:
-        pairs.append(("ymax", f"{merged['ymax']:g}"))
-    if merged.get("sort"):
-        pairs.append(("sort", merged["sort"]))
-        pairs.append(("dir", merged.get("dir", "asc")))
-    if merged.get("page", 1) > 1:
-        pairs.append(("page", str(merged["page"])))
-    return "/bond" + (("?" + "&".join(f"{k}={quote(str(v))}" for k, v in pairs)) if pairs else "")
-
-
-def _catalog_arrow(state: dict, field: str) -> str:
-    if state["sort"] != field:
-        return ""
-    return "▲" if state["dir"] == "asc" else "▼"
-
-
-def _catalog_sort_th(state: dict, num: int, field: str, label: str, title: str = "",
-                     extra: str = "") -> str:
-    """Заголовок-ссылка: сортировка работает и без JavaScript, и при пагинации."""
-    nxt = "desc" if (state["sort"] == field and state["dir"] == "asc") else "asc"
-    href = e(_catalog_url(state, sort=field, dir=nxt, page=1))
-    aria = ""
-    if state["sort"] == field:
-        aria = ' aria-sort="%s"' % ("ascending" if state["dir"] == "asc" else "descending")
-    t = f' title="{e(title)}"' if title else ""
-    arrow = f'<span class="dir">{_catalog_arrow(state, field)}</span>'
-    return (f'<th data-col="{num}"{t}{extra}{aria}>'
-            f'<a class="th-sort" href="{href}" rel="nofollow">{label}{arrow}</a></th>')
-
-
-def _catalog_pager(state: dict, page: int, pages: int, total: int) -> str:
-    """Постраничная навигация: ссылки, работают без JavaScript."""
-    if pages <= 1:
-        return ""
-    parts = ['<nav class="cat-pager" aria-label="Страницы каталога">',
-             f'<span class="pg-info">Страница {page} из {pages}</span>']
-    if page > 1:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}" rel="first">« Первая</a>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page - 1))}" rel="prev">‹ Назад</a>')
-    lo = max(1, page - 2)
-    hi = min(pages, page + 2)
-    if lo > 1:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=1))}">1</a>')
-        if lo > 2:
-            parts.append('<span class="pg-gap">…</span>')
-    for n in range(lo, hi + 1):
-        if n == page:
-            parts.append(f'<span class="pg-btn active" aria-current="page">{n}</span>')
-        else:
-            parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=n))}">{n}</a>')
-    if hi < pages:
-        if hi < pages - 1:
-            parts.append('<span class="pg-gap">…</span>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}">{pages}</a>')
-    if page < pages:
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=page + 1))}" rel="next">Вперёд ›</a>')
-        parts.append(f'<a class="pg-btn" href="{e(_catalog_url(state, page=pages))}" rel="last">Последняя »</a>')
-    parts.append(f'<span class="pg-total">всего {total}</span></nav>')
-    return "".join(parts)
-
-
-_CATALOG_PER_PAGE = 100
-_CATALOG_CACHE_MAX = 48
-_catalog_pages_cache: dict[str, tuple[str, float]] = {}
-
 # Признак «проблемной» бумаги: доходность, которая получается только если
 # эмитент расплатится. Одной цены ниже номинала недостаточно — длинные ОФЗ
 # с низким купоном торгуются по 50–56% при нормальной доходности 16%.
@@ -1434,6 +1202,28 @@ _CATALOG_SORT_FIELDS = {
     "coupon": "coupon", "freq": "freq", "close": "close", "risk": "risk",
     "listing": "listing", "maturity": "maturity", "offer": "offer",
 }
+
+
+def _ofz_comparison(item, references):
+    if (item['board'] != 'TQCB' or item['b'].get('face_unit') not in ('SUR', 'RUB')
+            or not item['duration'] or item['ytm'] is None or not references):
+        return '—'
+    base = min(references, key=lambda ref: (abs(ref['duration'] - item['duration']), ref['ticker']))
+    if abs(base['duration'] - item['duration']) > 0.5:
+        return '—'
+    return f"{(item['ytm'] - base['ytm']) * 100:+.0f} б.п. · {base['ticker']} ({base['duration']:.2f} г.)"
+
+
+def _comparison_data(bond, close):
+    face = bond.get('native_face_value')
+    accrued = bond.get('accrued_rub')
+    price = '—'
+    if (bond.get('face_unit') in ('SUR', 'RUB') and face and close is not None
+            and accrued is not None):
+        price = _fmt_money(float(face) * float(close) / 100 + float(accrued))
+    trades = bond.get('session_trades')
+    when = bond.get('session_time')
+    return [price, str(trades) + ' · ' + str(when) if trades is not None and when else '—']
 
 
 def _catalog_state(request: Request) -> dict:
@@ -1564,7 +1354,8 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
                             bonds[0]["ticker"] if bonds else "",
                             bonds[-1]["ticker"] if bonds else "",
                             max((b.get("fetched_at") or "" for b in bonds), default="")))
-    cache_key = _catalog_url(state, page=state["page"]) + "#" + fingerprint
+    show_map = len(bonds) <= _CATALOG_PER_PAGE or request.query_params.get('map') == '1'
+    cache_key = _catalog_url(state, page=state['page']) + '#' + fingerprint + str(show_map) + str(request.query_params.get('map') == '1')
     cached = _catalog_pages_cache.get(cache_key)
     if cached and now - cached[1] < _CATALOG_TTL:
         return HTMLResponse(cached[0], headers=_PUBLIC_CACHE)
@@ -1646,6 +1437,8 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
         })
 
     # High-yield threshold: OFZ median yield + 4pp (как было в клиентском фильтре)
+    references = [it for it in items if it['board'] == 'TQOB' and it['ticker'].startswith('SU262')
+                  and it['b'].get('face_unit') in ('SUR', 'RUB') and it['duration'] and it['ytm'] is not None]
     hy_min = 18.0
     ofz_yields = sorted(p[2] for p in map_points if p[4] == 0)
     if ofz_yields:
@@ -1739,7 +1532,8 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
             )
         rows_html.append(
             f'<tr data-board="{e(b["board"])}" data-yield="{my if my is not None else ""}"'
-            f' data-years="{years_v}" data-rb="{it["rb"]}">'
+            f' data-years="{years_v}" data-rb="{it["rb"]}"'
+            f' data-compare="{e(json.dumps(_comparison_data(b, close) + [_ofz_comparison(it, references)], ensure_ascii=False))}">'
             f'<td class="idx num" data-v="{i}">{i}</td>'
             f'<td class="nm" data-v="{e(b["name"])}" title="{e(b["name"])}">'
             f'<a href="/bond/{e(b["ticker"])}">{e(b["name"])}</a></td>'
@@ -1798,12 +1592,8 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
     ymin_v = "" if state["ymin"] is None else format(state["ymin"], "g")
     ymax_v = "" if state["ymax"] is None else format(state["ymax"], "g")
 
-    body = f"""{_CATALOG_CSS}
-<script>document.body.classList.add('catalog');</script>
-<nav class="crumbs"><a href="/">Главная</a> / Облигации</nav>
-<h1>Облигации Московской биржи: цены, доходность и карта доходности</h1>
-<p class="sub">{len(bonds)} торгуемых выпусков · цены закрытия Мосбиржи{date_label} · <a href="/ofz">Разборы ОФЗ с графиками и сценариями</a></p>
-<section class="ymap-box">
+    if show_map:
+        map_section = f"""<section class="ymap-box" id="yield-map">
   <div class="ymap-head">
     <h2>Карта доходности облигаций</h2>
     <div class="chips" id="map-chips">
@@ -1836,7 +1626,17 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
   </div>
   <div class="ymap-note" id="ymap-note"></div>
 </section>
-<script id="map-data" type="application/json">{map_json}</script>
+<script id="map-data" type="application/json">{map_json}</script>"""
+    else:
+        url = _catalog_url(state, page=page)
+        url += ('&' if '?' in url else '?') + 'map=1#yield-map'
+        map_section = f'<a class="btn" href="{e(url)}">Открыть карту доходности</a>'
+    body = f"""{_CATALOG_CSS}
+<script>document.body.classList.add('catalog');</script>
+<nav class="crumbs"><a href="/">Главная</a> / Облигации</nav>
+<h1>Облигации Московской биржи: цены, доходность и карта доходности</h1>
+<p class="sub">{len(bonds)} торгуемых выпусков · цены закрытия Мосбиржи{date_label} · <a href="/ofz">Разборы ОФЗ с графиками и сценариями</a></p>
+{map_section}
 <div class="cat-toolbar" style="margin-bottom:8px">
   <span class="strat-label">Стратегии (пока только ОФЗ: рейтинги в пакетной выдаче не подтверждены):</span>
   <div class="chips" id="strat-chips">{strat_chips}</div>
@@ -1858,6 +1658,7 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
 {_catalog_pager(state, page, pages, total)}
 <p class="scroll-hint">← Таблицу можно прокручивать по горизонтали: листинг, погашение и оферта — справа.</p>
 <div class="table-scroll">
+<script defer src="/static/compare.js?v=169"></script>
 <table class="cat-table" id="cat-table">
 <thead><tr>
   <th>№</th>
@@ -1895,7 +1696,7 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
   <p>Bond AI бесплатно посчитает доходность, покажет купонный календарь и предупредит об офертах.</p>
   <a class="btn btn-primary" href="/app?auth=register">Начать бесплатно</a>
 </div>
-{_MAP_JS}
+{_MAP_JS if show_map else ''}
 """
     jsonld = [{
         "@context": "https://schema.org",
@@ -1914,6 +1715,10 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
         prev_url=_BASE_URL + _catalog_url(state, page=page - 1) if page > 1 else "",
         next_url=_BASE_URL + _catalog_url(state, page=page + 1) if page < pages else "",
     )
+    if state['q'] or state['sort'] or state['board'] != 'all' or state['strat'] or any(
+            state[k] is not None for k in ('ymin', 'ymax')) or request.query_params.get('map') == '1':
+        html = html.replace('<meta name="robots" content="index, follow">',
+                            '<meta name="robots" content="noindex, follow">', 1)
     if len(_catalog_pages_cache) >= _CATALOG_CACHE_MAX:
         stale = [k for k, v in _catalog_pages_cache.items() if now - v[1] >= _CATALOG_TTL]
         for k in stale or list(_catalog_pages_cache):

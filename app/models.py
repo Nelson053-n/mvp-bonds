@@ -117,6 +117,11 @@ class InstrumentMetrics(BaseModel):
     accounting_managed: bool = False
     full_profit: float | None = None  # revaluation + aci×qty + realized_coupons (RUB)
     market_yield: float | None = None
+    duration_days: float | None = None
+    emitter_id: str | None = None
+    session_trades: int | None = None
+    market_time: str | None = None
+    close_as_of: date | None = None
     dividend_yield: float | None = None
     face_unit: str | None = None  # Валюта номинала (SUR, CNY, USD, EUR, CHF)
     fx_rate: float | None = None  # Курс валюты номинала к рублю (None/1.0 для рублёвых)
@@ -148,6 +153,11 @@ class BondSnapshot(BaseModel):
     next_coupon_date: date | None = None
     aci: float | None = None
     market_yield: float | None = None
+    duration_days: float | None = None
+    emitter_id: str | None = None
+    session_trades: int | None = None
+    market_time: str | None = None
+    close_as_of: date | None = None
     company_rating: str | None = None
     rating_source: str | None = None  # 'smartlab' | 'moex' | 'listlevel' | None
     is_qual: bool = False

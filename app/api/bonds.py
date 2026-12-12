@@ -127,8 +127,8 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
         f"/boards/{board}/securities.json"
         f"?iss.meta=off&iss.only=securities,marketdata"
         f"&securities.columns=SECID,ISIN,SECNAME,SHORTNAME,PREVLEGALCLOSEPRICE,PREVDATE,"
-        f"COUPONPERCENT,COUPONPERIOD,NEXTCOUPON,FACEVALUE,FACEUNIT,MATDATE,OFFERDATE,LOTSIZE,LISTLEVEL,BONDTYPE,BONDSUBTYPE"
-        f"&marketdata.columns=SECID,YIELD,VALTODAY"
+        f"COUPONPERCENT,COUPONPERIOD,NEXTCOUPON,FACEVALUE,FACEUNIT,MATDATE,OFFERDATE,LOTSIZE,LISTLEVEL,BONDTYPE,BONDSUBTYPE,ACCRUEDINT"
+        f"&marketdata.columns=SECID,YIELD,VALTODAY,NUMTRADES,SYSTIME"
         f"&limit=1000"
     )
     try:
@@ -199,6 +199,9 @@ async def _fetch_board(board: str) -> list[dict[str, Any]]:
             "bond_subtype": bond.get("BONDSUBTYPE"),
             "next_coupon": bond.get("NEXTCOUPON"),
             "native_face_value": bond.get("FACEVALUE"),
+            "accrued_rub": bond.get('ACCRUEDINT'),
+            "session_trades": mkt_data.get('NUMTRADES'),
+            "session_time": mkt_data.get('SYSTIME'),
             "previous_trade_date": bond.get("PREVDATE"),
             "fetched_at": fetched_at,
             "price": float(price),

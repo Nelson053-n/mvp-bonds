@@ -72,15 +72,33 @@ async function loadManualAccounting(pid) {
     if (!data.enabled) { ma('status').textContent = 'Учёт выплат ещё не включён. Начальные данные будут зафиксированы только после вашего подтверждения.'; return false; }
     ma('status').textContent = `Учёт с ${data.started_on}. База: ${data.basis === 'current' ? 'оценка на начало учёта' : 'цены покупки (без неизвестных НКД и комиссий)'}.`;
     ma('totals').textContent = `Бумаги: ${manualMoney(data.totals.securities_value)} · Свободно: ${manualMoney(data.totals.cash)} · Активы: ${manualMoney(data.totals.assets)} · Результат: ${manualMoney(data.totals.result)}`;
+    const totals = data.totals;
+    const rate = ma('benchmark');
+    rate.oninput = () => {
+      const amount = rate.checkValidity() ? depositEstimate(data.operations, rate.valueAsNumber,
+        new Date().toISOString().slice(0,10)) : null;
+      ma('vs-bank').textContent = !rate.checkValidity() ? 'Введите ставку от 0 до 100%.' :
+        amount === null ? 'Сценарий невозможен: проверьте даты и суммы снятий.' :
+        'Вклад: ' + manualMoney(amount) + (totals.valuation_complete ?
+        ' · Портфель минус вклад: ' + manualMoney(totals.assets - amount) : ' · Оценка портфеля неполная');
+    };
+    rate.oninput();
+    const annual = totals.xirr_pct == null ? 'нет однозначной оценки' :
+      totals.xirr_pct.toLocaleString('ru-RU', {maximumFractionDigits: 2}) + '% годовых';
+    ma('totals').textContent += ' · Сделки и переоценка с НКД: ' + manualMoney(totals.price_result)
+      + ' · Купоны: ' + manualMoney(totals.coupons) + ' · Комиссии: ' + manualMoney(totals.fees)
+      + ' · XIRR по журналу: ' + annual;
+    manualPlans = new Map(data.items.filter(i => i.source === 'custom' && i.quantity > 0)
+      .map(i => [String(i.id), i.schedule || []]));
     const previous = ma('item').value;
-    ma('item').replaceChildren(new Option('Весь портфель / новый тикер', ''));
-    for (const item of data.items) ma('item').add(new Option(`${item.ticker} · ${item.quantity} шт.`, item.id));
+    ma('item').replaceChildren(new Option('Весь портфель / новая бумага', ''));
+    for (const item of data.items) ma('item').add(new Option(`${item.custom_name || item.ticker} · ${item.quantity} шт.`, item.id));
     if ([...ma('item').options].some(o => o.value === previous)) ma('item').value = previous;
     ma('history').replaceChildren();
-    const items = new Map(data.items.map(i => [i.id, i.ticker]));
+    const items = new Map(data.items.map(i => [i.id, i.custom_name || i.ticker]));
     for (const op of [...data.operations].reverse()) {
       const tr = document.createElement('tr');
-      for (const text of [op.event_date, manualNames[op.kind], items.get(op.item_id) || '—', manualMoney(op.amount_minor / 100), Number(op.quantity) || '—', op.source === 'opening' ? 'Начальное состояние' : op.source === 'moex_confirmed' ? 'MOEX · подтверждено' : 'Подтверждено вручную']) {
+      for (const text of [op.event_date, manualNames[op.kind], items.get(op.item_id) || '—', manualMoney(op.amount_minor / 100) + (op.fx_details ? ` (${op.fx_details})` : ''), Number(op.quantity) || '—', op.source === 'opening' ? 'Начальное состояние' : op.source === 'moex_confirmed' ? 'MOEX · подтверждено' : 'Подтверждено вручную']) {
         const td = document.createElement('td'); td.textContent = text; tr.append(td);
       }
       ma('history').append(tr);
@@ -89,6 +107,7 @@ async function loadManualAccounting(pid) {
     ma('date').min = data.started_on;
     ma('date').max = new Date().toLocaleDateString('sv-SE');
     manualFormKind();
+    refreshManualPlan();
     const changed = Number(window.cashTotalRub || 0) !== data.totals.cash;
     window.cashTotalRub = data.totals.cash;
     if (changed) renderTable();
@@ -104,12 +123,68 @@ async function loadManualAccounting(pid) {
 function manualFormKind() {
   const kind = ma('kind').value;
   ma('quantity-label').style.display = ['buy','sell','redemption'].includes(kind) ? '' : 'none';
-  ma('ticker-label').style.display = kind === 'buy' && !ma('item').value ? '' : 'none';
+  const newBond = kind === 'buy' && !ma('item').value;
+  const custom = newBond && ma('new-type').value === 'custom';
+  ma('new-type-label').style.display = newBond ? '' : 'none';
+  ma('ticker-label').style.display = newBond && !custom ? '' : 'none';
+  ma('ticker').required = newBond && !custom;
+  for (const name of ['custom-name', 'custom-nominal', 'custom-price']) {
+    ma(name + '-label').style.display = custom ? '' : 'none';
+    ma(name).required = custom && name !== 'custom-price';
+  }
   ma('item').disabled = ['deposit','withdraw'].includes(kind);
-  ma('amount-label').textContent = kind === 'valuation' ? 'Цена одной бумаги, ₽' : 'Общая сумма, ₽';
+  const fx = custom && ma('currency').value !== 'RUB';
+  const unit = fx ? ma('currency').value : '₽';
+  ma('currency-label').style.display = custom ? '' : 'none';
+  ma('rate-label').style.display = fx ? '' : 'none';
+  ma('rate').required = fx;
+  ma('rate').disabled = !fx;
+  ma('custom-nominal-label').firstChild.nodeValue = 'Номинал одной бумаги, ' + unit;
+  ma('custom-price-label').firstChild.nodeValue = 'Оценка одной бумаги, ' + unit;
+  ma('amount-label').textContent = kind === 'valuation' ? 'Цена одной бумаги, ₽' : 'Общая сумма, ' + unit;
   ma('amount').min = kind === 'valuation' ? '0' : '0.01';
 }
 ma('item').addEventListener('change', manualFormKind);
+ma('new-type').addEventListener('change', manualFormKind);
+ma('currency').addEventListener('change', () => { ma('rate').value = ''; manualFormKind(); });
+
+function depositEstimate(operations, rate, end) {
+  let value = 0, previous = null;
+  const flows = operations.filter(o => ['opening','deposit','withdraw'].includes(o.kind));
+  if (!flows.length || !Number.isFinite(rate) || rate < 0 || rate > 100) return null;
+  for (const op of [...flows, {event_date:end, amount_minor:0}]) {
+    const date = Date.parse(op.event_date);
+    if (!Number.isFinite(date) || (previous !== null && date < previous)) return null;
+    if (previous !== null) value *= (1 + rate / 100) ** ((date - previous) / 86400000 / 365);
+    value += op.amount_minor * (op.kind === 'withdraw' ? -1 : 1);
+    if (!Number.isFinite(value) || value < -0.00001) return null;
+    previous = date;
+  }
+  return Math.round(value) / 100;
+}
+
+let manualPlans = new Map();
+function refreshManualPlan() {
+  const plan = manualPlans.get(ma('item').value);
+  ma('plan').hidden = !plan;
+  ma('plan-lines').value = (plan || []).map(p => [p.due,p.coupon,p.principal].join('; ')).join('\n');
+}
+ma('item').addEventListener('change', refreshManualPlan);
+ma('plan-save').addEventListener('click', () => {
+  const item = ma('item').value;
+  if (!manualPlans.has(item)) return;
+  const lines = ma('plan-lines').value.trim();
+  if (!lines && !confirm('Очистить график?')) return;
+  manualAction(async () => {
+    const payments = lines.split('\n').filter(x => x.trim()).map(line => {
+      const fields = line.split(';').map(x => x.trim().replace(',', '.'));
+      if (fields.length !== 3) throw Error('Укажите дату, купон и возврат через точку с запятой');
+      return {due:fields[0],coupon:fields[1],principal:fields[2]};
+    });
+    await manualApi('/schedule', {method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({item_id:Number(item),payments})});
+  });
+});
 
 async function manualAction(action) {
   if (manualBusy) return;
@@ -142,7 +217,13 @@ function manualSubmit(event) {
     return;
   }
   const data = {kind,event_date:ma('date').value,amount:ma('amount').value,quantity:['buy','sell','redemption'].includes(kind)?ma('quantity').value:'0',item_id:['deposit','withdraw'].includes(kind)?null:itemId};
-  if (kind === 'buy' && !itemId) data.ticker = ma('ticker').value.trim().toUpperCase();
+  if (kind === 'buy' && !itemId) {
+    if (ma('new-type').value === 'custom') {
+      data.custom_bond = {currency:ma('currency').value,rate:ma('rate').disabled ? null : ma('rate').value,name:ma('custom-name').value.trim(),nominal:ma('custom-nominal').value,price:ma('custom-price').value || null};
+    } else {
+      data.ticker = ma('ticker').value.trim().toUpperCase();
+    }
+  }
   const signature = JSON.stringify([portfolioId,data]);
   if (!manualRequest || manualRequest.signature !== signature) manualRequest = {signature,id:crypto.randomUUID()};
   data.request_id = manualRequest.id;
@@ -181,10 +262,11 @@ async function manualLoadPayments() {
   finally { manualBusy=false; }
 }
 
-async function manualExport() {
+ma('excel').addEventListener('click', () => manualExport(true));
+async function manualExport(excel = false) {
   try {
-    const response=await manualApi('/export');
+    const response=await manualApi(excel ? '/export.xlsx' : '/export');
     const url=URL.createObjectURL(await response.blob());
-    const a=document.createElement('a');a.href=url;a.download='operations.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    const a=document.createElement('a');a.href=url;a.download=excel?'portfolio.xlsx':'operations.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   } catch(e) { ma('message').textContent=e.message; }
 }

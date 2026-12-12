@@ -317,6 +317,36 @@ async def test_catalog_table_fits_page_width(client):
     assert "position:sticky" in sticky_block and "td.nm" in sticky_block
 
 
+def test_nearest_ofz_comparison():
+    row = dict(board='TQCB', b=dict(face_unit='SUR'), duration=3, ytm=17.5)
+    refs = [dict(ticker='SU26201', duration=2.6, ytm=16), dict(ticker='SU26202', duration=3.1, ytm=15)]
+    assert bond_pages._ofz_comparison(row, refs).startswith('+250 б.п. · SU26202')
+    assert bond_pages._ofz_comparison(dict(row, duration=5), refs) == '—'
+    assert bond_pages._ofz_comparison(dict(row, b=dict(face_unit='USD')), refs) == '—'
+
+
+def test_comparison_data_requires_rub_face_and_dated_trades():
+    data = dict(native_face_value=1000, accrued_rub=2.53, face_unit='SUR',
+                session_trades=0, session_time='2026-12-11 18:30')
+    assert bond_pages._comparison_data(data, 49.88) == ['501,33', '0 · 2026-12-11 18:30']
+    assert bond_pages._comparison_data(dict(data, face_unit='USD', session_time=None), 49.88) == ['—', '—']
+    assert bond_pages._comparison_data(dict(data, accrued_rub=None), 49.88)[0] == '—'
+
+
+async def test_catalog_large_map_and_robots(client, monkeypatch):
+    async def fake_large():
+        return [dict(_FAKE_BONDS[0], ticker=f'B{i:04d}') for i in range(120)]
+    monkeypatch.setattr(bond_pages, '_catalog_bonds', fake_large)
+    basic = await client.get('/bond')
+    mapped = await client.get('/bond?map=1')
+    filtered = await client.get('/bond?q=B001')
+    assert 'id="map-data"' not in basic.text and 'map=1#yield-map' in basic.text
+    assert 'id="map-data"' in mapped.text and len(mapped.content) > len(basic.content)
+    assert 'content="index, follow"' in basic.text
+    assert all('content="noindex, follow"' in r.text for r in (mapped, filtered))
+    assert (await client.get('/bond')).content == basic.content
+
+
 async def test_catalog_yield_map(client):
     resp = await client.get("/bond")
     assert resp.status_code == 200

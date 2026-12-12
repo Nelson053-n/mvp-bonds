@@ -854,15 +854,15 @@
             parts.push('средневзвешенная');
           }
           parts.push(`<span style="font-size:10px;color:var(--text-muted);">после налогов: ${netYtm.toFixed(1)}%</span>`);
-          // Duration inline
-          const now = new Date();
-          const withMat = rows.filter(r => r.type === 'bond' && r.current_value > 0)
-            .map(r => ({ r, yrs: _bondMaturityYears(r, now) }))
-            .filter(x => x.yrs != null && x.yrs > 0);
-          if (withMat.length) {
-            const totVal = withMat.reduce((s, x) => s + x.r.current_value, 0);
-            const mac = withMat.reduce((s, x) => s + x.yrs * x.r.current_value, 0) / totVal;
-            parts.push(`<span style="font-size:10px;color:var(--text-muted);" title="Средневзвешенный срок до погашения (Macaulay duration). Чем больше — тем чувствительнее портфель к ставке ЦБ.">дюрация: ${mac.toFixed(1)} г</span>`);
+          const priced = rows.filter(r => r.type === 'bond' && !r.no_market_data && r.current_value > 0);
+          const covered = priced.filter(r => Number.isFinite(r.duration_days) && r.duration_days > 0);
+          if (covered.length) {
+            const total = priced.reduce((s,r) => s + r.current_value, 0);
+            const known = covered.reduce((s,r) => s + r.current_value, 0);
+            const years = covered.reduce((s,r) => s + r.current_value * r.duration_days, 0) / known / 365;
+            parts.push('Дюрация MOEX: ' + years.toFixed(2) + ' г. · охват ' + (100 * known / total).toFixed(1) + '% стоимости оценённых облигаций');
+          } else {
+            parts.push('Дюрация MOEX: нет данных');
           }
           sub.innerHTML = parts.join('<br>');
         }
@@ -1511,14 +1511,17 @@
           return;
         }
         const sevOrder = { high: 0, medium: 1, low: 2 };
-        const sorted = [...anomalies].sort((a, b) => (sevOrder[a.severity] || 99) - (sevOrder[b.severity] || 99));
-        list.innerHTML = sorted.slice(0, 5).map(a => {
+        const sorted = [...anomalies].sort((a, b) => (sevOrder[a.severity] ?? 99) - (sevOrder[b.severity] ?? 99));
+        const alerts = sorted.map(a => {
           const dot = a.severity === 'high' ? '#dc2626' : a.severity === 'medium' ? '#f59e0b' : '#64748b';
           return `<div style="display:flex;align-items:center;gap:8px;">
             <span style="width:6px;height:6px;border-radius:50%;background:${dot};flex-shrink:0;"></span>
             <span>${esc(a.text)}</span>
           </div>`;
-        }).join('');
+        });
+        list.innerHTML = alerts.slice(0, 5).join('') + (alerts.length > 5
+          ? '<details><summary>Все остальные предупреждения: ' + (alerts.length - 5) + '</summary>' + alerts.slice(5).join('') + '</details>'
+          : '');
         banner.style.display = '';
       }
 
@@ -8394,7 +8397,12 @@
         });
       }
 
+      let analyticsEpoch = 0;
       async function loadExtraAnalytics() {
+        const epoch = ++analyticsEpoch;
+        const scope = isAllMode ? 'all' : portfolioId;
+        showCashCalendar(null);
+        showIssuerGroups(null);
         if (shareToken) return; // share-mode не имеет этих endpoint-ов
         if (!isAllMode && !portfolioId) return;
         try {
@@ -8403,8 +8411,32 @@
             : `/portfolios/${portfolioId}/analytics-extra`;
           const [keyRateR, extraR] = await Promise.all([
             apiFetch('/portfolios/meta/key-rate').then(r => r.ok ? r.json() : null).catch(() => null),
-            apiFetch(extraUrl).then(r => r.ok ? r.json() : null).catch(() => null),
+            apiFetch(extraUrl + '?calendar=true').then(r => r.ok ? r.json() : null).catch(() => null),
           ]);
+          if (epoch !== analyticsEpoch || shareToken || scope !== (isAllMode ? 'all' : portfolioId)) return;
+          showCashCalendar(extraR?.calendar);
+          showIssuerGroups(extraR?.issuer_exposures);
+          const refine = document.getElementById('cash-refine');
+          const status = document.getElementById('cash-status');
+          const current = () => epoch === analyticsEpoch && !shareToken && scope === (isAllMode ? 'all' : portfolioId);
+          status.textContent = '';
+          refine.disabled = false;
+          refine.onclick = async () => {
+            if (!current() || refine.disabled) return;
+            refine.disabled = true;
+            status.textContent = 'Запрашиваем графики…';
+            try {
+              const res = await apiFetch(extraUrl + '?calendar=true&exchange=true');
+              if (!res.ok) throw Error(String(res.status));
+              const result = await res.json();
+              if (!current()) return;
+              showCashCalendar(result.calendar);
+              renderEventsCard(result.events || []);
+              status.textContent = 'Графики MOEX: ' + result.calendar.exchange_count + ' из ' + result.calendar.eligible + ' рублёвых выпусков.';
+            } catch (err) {
+              if (current()) status.textContent = err.message === '429' ? 'Повторите через минуту.' : 'Графики недоступны. Сохранён предыдущий прогноз.';
+            } finally { if (current()) refine.disabled = false; }
+          };
           if (keyRateR && keyRateR.key_rate) window._keyRate = keyRateR.key_rate;
           if (extraR) {
             window._analyticsExtra = extraR;
@@ -8631,6 +8663,14 @@
             return;
           }
           let html = '';
+          if (d.facts) {
+            const f = d.facts;
+            const pct = v => Number.isFinite(v) ? v.toLocaleString('ru-RU') + '%' : 'нет данных';
+            html += '<p>Крупнейшая оценённая позиция: ' + pct(f.largest_position_pct)
+              + '. При росте доходностей на 2 п.п. ориентировочное изменение цены: '
+              + pct(f.yield_plus_2pp_price_pct) + '. Охват: ' + pct(f.shock_coverage_pct)
+              + ' стоимости оценённых облигаций. Расчёт по дюрации без флоатеров, не прогноз.</p>';
+          }
           if (d.summary) html += '<div style="margin-bottom:10px;font-weight:600;color:var(--text-primary);">' + _escHtml(d.summary) + '</div>';
           if (Array.isArray(d.points) && d.points.length) {
             html += '<ul style="margin:0;padding-left:18px;">' +

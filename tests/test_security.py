@@ -18,7 +18,28 @@ class TestSecurityHeaders:
     async def test_csp_header(self, client: AsyncClient) -> None:
         """CSP header must be set."""
         r = await client.get("/health")
-        assert "Content-Security-Policy" in r.headers
+        policy = r.headers["Content-Security-Policy"]
+        assert "object-src 'none'" in policy
+        assert "base-uri 'none'" in policy
+        assert "form-action 'self' https://test.bondai.ru https://bondai.ru;" in policy
+
+    @pytest.mark.parametrize('route', ['/app', '/all', '/admin/promo'])
+    async def test_dashboard_script_hashes(self, client, route):
+        import base64
+        import hashlib
+        import re
+        response = await client.get(route)
+        assert response.status_code == 200
+        policy = response.headers['Content-Security-Policy']
+        directive = policy.split('script-src-elem ', 1)[1].split(';', 1)[0]
+        assert "'unsafe-inline'" not in directive
+        blocks = re.findall(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', response.text, re.S)
+        expected = {base64.b64encode(hashlib.sha256(b.encode()).digest()).decode() for b in blocks}
+        assert len(expected) == 3
+        assert set(re.findall(r"'sha256-([^']+)'", directive)) == expected
+        sw = (await client.get('/sw.js')).text
+        for asset in re.findall(r'"(/static/[^" ]+\?v=\d+)"', response.text):
+            assert asset in sw
 
     async def test_x_frame_options(self, client: AsyncClient) -> None:
         """X-Frame-Options must be DENY."""

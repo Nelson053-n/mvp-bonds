@@ -1,10 +1,12 @@
-const CACHE_NAME = 'bond-ai-v153';
+const CACHE_NAME = 'bond-ai-v171';
 const STATIC_ASSETS = [
   '/manifest.json',
-  '/static/translations.js?v=150',
-  '/static/styles.css?v=150',
-  '/static/app.js?v=153',
-  '/static/accounting.js?v=150',
+  '/static/translations.js?v=151',
+  '/static/styles.css?v=151',
+  '/static/cashflow.js?v=154',
+  '/static/issuer-groups.js?v=170',
+  '/static/app.js?v=171',
+  '/static/accounting.js?v=171',
 ];
 
 self.addEventListener('install', (event) => {
