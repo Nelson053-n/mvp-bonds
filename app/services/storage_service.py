@@ -134,7 +134,7 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 18
+    SCHEMA_VERSION = 19
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -187,6 +187,7 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             (16, self._migration_v16),
             (17, self._migration_v17),
             (18, self._migration_v18),
+            (19, self._migration_v19),
         ]
 
         for version, migrate in migrations:
@@ -197,6 +198,13 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v19(self, conn: sqlite3.Connection) -> None:
+        conn.execute('''CREATE TABLE IF NOT EXISTS alert_archive (
+            id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL, event_key TEXT NOT NULL, message TEXT NOT NULL,
+            closed TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            UNIQUE(user_id, scope, event_key))''')
 
     def _migration_v18(self, conn: sqlite3.Connection) -> None:
         if 'fx_details' not in {r[1] for r in conn.execute('PRAGMA table_info(manual_operations)')}:

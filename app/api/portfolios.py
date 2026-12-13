@@ -63,7 +63,7 @@ def _yield_to_offer_anomaly(r, today) -> dict | None:
         return None
     date_str = f"{near.day} {_MONTHS_RU[near.month]} {near.year}"
     return {
-        "type": "yield_to_offer",
+        "type": "yield_to_offer", "event": near.isoformat(),
         "ticker": r.ticker,
         "text": (
             f"{r.ticker}: доходность {my:.0f}% — это доходность к оферте "
@@ -502,7 +502,7 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
                 for tkr, hist in history_by_ticker.items():
                     if len(hist) >= 2 and rating_worsened(hist[0][0], hist[-1][0]):
                         anomalies.append({
-                            "type": "rating_downgrade",
+                            "type": "rating_downgrade", "event": hist[-1][0],
                             "ticker": tkr,
                             "text": (
                                 f"{_instrument_label(tkr, names.get(tkr))}: рейтинг снижен "
@@ -549,7 +549,7 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
             d = getattr(r, fld, None)
             if d and today < d <= soon and (r.ticker, fld) not in seen_event:
                 anomalies.append({
-                    "type": "imminent_event",
+                    "type": "imminent_event", "event": f"{fld}:{d.isoformat()}",
                     "ticker": r.ticker,
                     "text": (
                         f"{_instrument_label(r.ticker, getattr(r, 'name', ''))}: "
@@ -653,6 +653,48 @@ async def _calendar_response(rows, ids, calendar, exchange, user):
     data['calendar'].update(exchange_count=len(published), eligible=eligible)
     data['events'] = forecast(rows, start, start + timedelta(days=30), plans, published)
     return data
+
+
+class ClosedAlert(BaseModel):
+    key: str = Field(min_length=1, max_length=8192)
+    text: str = Field(min_length=1, max_length=32000)
+
+
+async def _alert_owner(scope, user):
+    if scope != 'all':
+        if not scope.isascii() or not scope.isdigit() or len(scope) > 18 or str(int(scope)) != scope:
+            raise HTTPException(404, 'Портфель не найден')
+        await get_portfolio_or_403(int(scope), user)
+    if not user_is_pro(user):
+        raise HTTPException(403, 'Доступно в тарифе Pro')
+    return int(user['sub'])
+
+
+@router.get('/{scope}/alert-journal')
+async def alert_history(scope: str, user: dict = Depends(get_current_user)):
+    from fastapi.responses import JSONResponse
+    uid = await _alert_owner(scope, user)
+    with storage_service._connect() as conn:
+        history = [dict(key=k, text=t, closed=d) for k, t, d in conn.execute(
+            'SELECT event_key,message,closed FROM alert_archive WHERE user_id=? AND scope=? ORDER BY id DESC',
+            (uid, scope))]
+    return JSONResponse(history, headers={'Cache-Control': 'private, no-store'})
+
+
+@router.post('/{scope}/alert-journal')
+async def close_alerts(scope: str, alerts: list[ClosedAlert], user: dict = Depends(get_current_user)):
+    uid = await _alert_owner(scope, user)
+    if not 1 <= len(alerts) <= 1000 or sum(len(a.key) + len(a.text) for a in alerts) > 500000:
+        raise HTTPException(400, 'Недопустимый размер списка')
+    if not storage_service.check_rate_limit(f'alert-close:{uid}', 60, 60):
+        raise HTTPException(429, 'Повторите через минуту')
+    with storage_service._connect() as conn:
+        conn.executemany('INSERT INTO alert_archive(user_id,scope,event_key,message) VALUES (?,?,?,?) '
+                         'ON CONFLICT(user_id,scope,event_key) DO NOTHING',
+                         [(uid, scope, a.key, a.text) for a in alerts])
+        conn.commit()
+    logger.info('AUDIT alert_close user_id=%d scope=%s count=%d', uid, scope, len(alerts))
+    return await alert_history(scope, user)
 
 
 @router.get("/all/analytics-extra")

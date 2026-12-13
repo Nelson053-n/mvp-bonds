@@ -50,7 +50,8 @@ function yieldAlerts(data, redraw) {
       lines.push(parts.join(' · '));
     }
     result.push({severity:['low','medium','high'][level],color:['#eab308','#f97316','#dc2626'][level],
-      peak:max,text:lines.join('\n')});
+      members:hits.map(i => [i.ticker, i.yield_pct > limits[2] ? 2 : i.yield_pct >= limits[1] ? 1 : 0])
+        .sort((a,b) => a[0].localeCompare(b[0])), peak:max,text:lines.join('\n')});
   }
   return result.sort((a,b) => b.peak-a.peak);
 }

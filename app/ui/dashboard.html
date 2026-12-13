@@ -106,12 +106,19 @@
           </div>
         </div>
 
+        <div id="alert-tools" hidden style="margin-bottom:10px">
+          <details id="alert-log">
+            <summary style="cursor:pointer;font-size:13px;font-weight:600">Журнал уведомлений <span id="alert-count"></span></summary>
+            <div id="alert-history" class="card" style="max-height:48vh;overflow:auto;padding:12px;margin-top:8px"></div>
+          </details>
+          <span role="status" id="alert-feedback"></span>
+        </div>
         <!-- Anomalies alert banner -->
         <div id="anomalies-banner" style="display:none;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);border-radius:var(--radius);padding:12px 16px;margin-bottom:10px;">
           <div style="display:flex;align-items:flex-start;gap:12px;">
             <span style="font-size:18px;line-height:1;">⚠️</span>
             <div style="flex:1;min-width:0;">
-              <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">Обратите внимание</div>
+              <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">Обратите внимание <button type="button" class="btn btn-secondary" id="alert-close-all" style="float:right">Закрыть все</button></div>
               <div id="anomalies-list" style="font-size:12px;color:var(--text-secondary);display:flex;flex-direction:column;gap:4px;"></div>
             </div>
           </div>
@@ -1741,8 +1748,9 @@
     <script src="/static/translations.js?v=151"></script>
     <script src="/static/cashflow.js?v=154"></script>
     <script src="/static/issuer-groups.js?v=170"></script>
-    <script src="/static/yield-alerts.js?v=172"></script>
-    <script src="/static/app.js?v=172"></script>
+    <script src="/static/yield-alerts.js?v=173"></script>
+    <script src="/static/alert-journal.js?v=173"></script>
+    <script src="/static/app.js?v=173"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

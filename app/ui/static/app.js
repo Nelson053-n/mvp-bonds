@@ -1503,35 +1503,9 @@
 
       // ── ANOMALIES BANNER ─────────────────────────────────────────
       function renderAnomaliesBanner(anomalies, yields) {
-        const original = anomalies;
-        const grouped = yieldAlerts(yields, () => renderAnomaliesBanner(original, yields));
-        if (yields) anomalies = [...grouped, ...original.filter(a => a.type !== 'yield_warning')];
-        const banner = document.getElementById('anomalies-banner');
-        const list = document.getElementById('anomalies-list');
-        if (!banner || !list) return;
-        if (!anomalies || !anomalies.length) {
-          list.replaceChildren();
-          banner.style.display = 'none';
-          return;
-        }
-        const sevOrder = { high: 0, medium: 1, low: 2 };
-        const sorted = [...anomalies].sort((a, b) => (sevOrder[a.severity] ?? 99) - (sevOrder[b.severity] ?? 99));
-        const alerts = sorted.map(a => {
-          const dot = a.color || (a.severity === 'high' ? '#dc2626' : a.severity === 'medium' ? '#f59e0b' : '#64748b');
-          return `<div style="display:flex;align-items:center;gap:8px;">
-            <span style="width:6px;height:6px;border-radius:50%;background:${dot};flex-shrink:0;"></span>
-            <span style="white-space:pre-line;overflow-wrap:anywhere;line-height:1.6">${esc(a.text)}</span>
-          </div>`;
-        });
-        list.innerHTML = alerts.slice(0, 5).join('') + (alerts.length > 5
-          ? '<details><summary>Все остальные предупреждения: ' + (alerts.length - 5) + '</summary>' + alerts.slice(5).join('') + '</details>'
-          : '');
-        if (grouped.length) {
-          const note = document.createElement('small');
-          note.textContent = 'На ' + yields.date.split('-').reverse().join('.') + '. Доходность не гарантирована. Проверьте кредитный риск эмитента. Стоимость позиции — не прогноз потерь.';
-          list.append(note);
-        }
-        banner.style.display = '';
+        const grouped = yieldAlerts(yields, () => renderAnomaliesBanner(anomalies, yields));
+        const alerts = yields ? [...grouped, ...anomalies.filter(a => a.type !== 'yield_warning')] : anomalies;
+        alertJournal.render(alerts, yields?.date);
       }
 
       // Месяц в родительном падеже для фраз «до конца …»
@@ -8413,6 +8387,7 @@
         showCashCalendar(null);
         showIssuerGroups(null);
         window._analyticsExtra = null;
+        alertJournal.clear();
         renderAnomaliesBanner([]);
         if (shareToken) return; // share-mode не имеет этих endpoint-ов
         if (!isAllMode && !portfolioId) return;
@@ -8420,11 +8395,14 @@
           const extraUrl = isAllMode
             ? '/portfolios/all/analytics-extra'
             : `/portfolios/${portfolioId}/analytics-extra`;
-          const [keyRateR, extraR] = await Promise.all([
+          const [keyRateR, extraR, archive] = await Promise.all([
             apiFetch('/portfolios/meta/key-rate').then(r => r.ok ? r.json() : null).catch(() => null),
             apiFetch(extraUrl + '?calendar=true').then(r => r.ok ? r.json() : null).catch(() => null),
+            apiFetch('/portfolios/' + scope + '/alert-journal', {cache:'no-store'}).then(r => r.ok ? r.json() : null).catch(() => null),
           ]);
           if (epoch !== analyticsEpoch || shareToken || scope !== (isAllMode ? 'all' : portfolioId)) return;
+          if (extraR || archive?.length) alertJournal.start(scope, archive, apiFetch,
+            () => epoch === analyticsEpoch && !shareToken && scope === (isAllMode ? 'all' : portfolioId));
           showCashCalendar(extraR?.calendar);
           showIssuerGroups(extraR?.issuer_exposures);
           const refine = document.getElementById('cash-refine');
