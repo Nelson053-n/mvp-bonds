@@ -14,7 +14,9 @@ from app.services.crypto_utils import encrypt_token
 from app.services.moex_service import moex_service
 from app.services.storage_service import storage_service
 from app.services.tbank_service import TBankError, TBankService
-from app.services.tbank_sync_service import do_sync_one, parse_pending_removal
+from app.services.tbank_sync_service import (
+    do_sync_one, parse_pending_removal, sync_error_text, sync_status_message,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/tbank", tags=["tbank"])
@@ -150,6 +152,7 @@ async def import_tbank_portfolio(
                 purchase_price=item["purchase_price"],
                 portfolio_id=portfolio_id,
                 source="tbank",
+                figi=item.get("figi"),
             )
             added += 1
         except Exception as exc:
@@ -230,12 +233,18 @@ async def tbank_sync_enable(
     # Validate token
     svc = TBankService(payload.token)
     try:
-        await svc.get_accounts()
+        accounts = await svc.get_accounts()
     except TBankError as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
     except Exception as exc:
         logger.exception("Unexpected error validating T-Bank token for sync/enable")
         raise HTTPException(status_code=500, detail="Ошибка подключения к Т-Банк API") from exc
+
+    if not any(a["id"] == payload.account_id for a in accounts):
+        raise HTTPException(400, "Счёт не найден")
+    existing = storage_service.get_sync_config(payload.portfolio_id)
+    if existing and existing["tbank_account_id"] != payload.account_id:
+        raise HTTPException(409, "Для другого счёта создайте отдельный портфель")
 
     # Encrypt and persist (uses the dedicated token-encryption key)
     token_enc = encrypt_token(payload.token)
@@ -258,9 +267,13 @@ async def tbank_sync_enable(
     except Exception as exc:
         sync_error = str(exc)
 
+    sync_error = sync_error or result.get("sync_error")
     cfg = storage_service.get_sync_config(payload.portfolio_id)
     return {
-        "ok": True,
+        "ok": not sync_error and not result.get("skipped"),
+        "errors": result.get("errors", []),
+        "skipped": result.get("skipped", False),
+        "removed": result.get("removed", 0),
         "last_sync_at": cfg["last_sync_at"] if cfg else None,
         "masked_token": payload.token[:4] + "***",
         "added": result.get("added", 0),
@@ -284,9 +297,7 @@ async def tbank_sync_status(
         return {"enabled": False}
 
     pending_removal = parse_pending_removal(cfg.get("last_sync_error"))
-    last_error = cfg["last_sync_error"]
-    if last_error and last_error.startswith("PENDING_REMOVAL:"):
-        last_error = None  # Don't expose raw prefix to UI
+    last_error = sync_error_text(cfg["last_sync_error"])
 
     cash: list[dict] = []
     raw_cash = cfg.get("cash_balance")
@@ -375,7 +386,10 @@ async def tbank_sync_now(
 
     cfg = storage_service.get_sync_config(payload.portfolio_id)
     return {
-        "ok": True,
+        "ok": not result.get("sync_error") and not result.get("skipped"),
+        "errors": result.get("errors", []),
+        "sync_error": result.get("sync_error"),
+        "removed": result.get("removed", 0),
         "last_sync_at": cfg["last_sync_at"] if cfg else None,
         "added": result.get("added", 0),
         "updated": result.get("updated", 0),
@@ -397,20 +411,26 @@ async def tbank_sync_confirm_removal(
     if not cfg:
         raise HTTPException(status_code=404, detail="Синхронизация не настроена")
 
-    removed = 0
-    if payload.confirm and payload.tickers:
-        removed = storage_service.soft_delete_tbank_items(payload.portfolio_id, payload.tickers)
-        if removed > 0:
-            cache_service.invalidate(payload.portfolio_id)
-
-    # Clear PENDING_REMOVAL from last_sync_error
-    current_error = cfg.get("last_sync_error", "") or ""
-    if current_error.startswith("PENDING_REMOVAL:"):
-        storage_service.update_sync_status(
-            payload.portfolio_id,
-            cfg["last_sync_at"] or "",
-            None,
+    pending = parse_pending_removal(cfg["last_sync_error"])
+    selected = set(payload.tickers)
+    if not selected or not selected.issubset(pending):
+        raise HTTPException(409, "Список для сверки изменился. Обновите портфель")
+    items = []
+    if payload.confirm:
+        items = [i for i in storage_service.get_tbank_items(payload.portfolio_id)
+                 if i["ticker"] in selected and (not cfg["bonds_only"] or i["instrument_type"] == "bond")]
+        if len(items) != len(selected) or {i["ticker"] for i in items} != selected:
+            raise HTTPException(409, "Не удалось однозначно определить позиции")
+    remaining = [t for t in pending if t not in selected]
+    try:
+        removed = storage_service.close_tbank_items(
+            cfg, items, resolve=True,
+            remaining_error=sync_status_message(sync_error_text(cfg["last_sync_error"]), remaining),
         )
+    except ValueError as exc:
+        raise HTTPException(409, "Список для сверки изменился. Обновите портфель") from exc
+    if removed:
+        cache_service.invalidate(payload.portfolio_id)
 
     logger.info(
         "AUDIT tbank_confirm_removal: user_id=%d portfolio_id=%d confirm=%s removed=%d",

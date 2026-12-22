@@ -1,0 +1,345 @@
+"""The cabinet's T-Bank sync routes, with only broker I/O and credentials replaced."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.api import tbank
+from app.services import tbank_sync_service
+from app.services.tbank_service import TBankService
+
+
+def position(ticker):
+    return {"ticker": ticker, "figi": "F-" + ticker, "instrumentType": "bond",
+            "quantity": {"units": "10"}, "averagePositionPrice": {"units": "900"}}
+
+
+def trade(kind, hours, qty=10, **fields):
+    when = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+    return {
+        "type": "OPERATION_TYPE_" + kind, "id": str(hours), "figi": "F-A",
+        "brokerAccountId": "account", "ticker": "A",
+        "instrumentType": "bond", "state": "OPERATION_STATE_EXECUTED",
+        "date": when, "tradesInfo": {"trades": [{"date": when, "quantity": str(qty)}]},
+        "quantity": str(qty), "quantityDone": str(qty), "quantityRest": "0",
+        **fields,
+    }
+
+
+@pytest.fixture
+def broker(monkeypatch, storage_service, client, auth_headers):
+    db = storage_service
+    pid = db.create_portfolio(1, "Synthetic T-Bank")
+    db.upsert_sync_config(pid, "fake", "test", "account", True)
+    seen = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+    db.update_sync_status(pid, seen, None)
+    db.update_operations_sync_at(pid, seen)
+    buy = trade("BUY", -7)
+    data = SimpleNamespace(
+        pid=pid, db=db, seen=seen, journal_buy=buy,
+        snapshot={"accountId": "account", "positions": [
+            {"ticker": "RUB000UTSTOM", "instrumentType": "currency", "quantity": {"units": "12"}},
+        ]},
+        journal={"items": [trade("SELL", -2), buy, trade("COUPON", -5, payment={"units": "48"})],
+                 "hasNext": False},
+    )
+
+    def hold(qty=10):
+        db.add_item("A", "bond", qty, 900, pid, source="tbank", figi="F-A")
+        db.upsert_tbank_coupons(pid, "F-A", 48, buy["date"])
+
+    def coupons():
+        with db._connect() as conn:
+            return conn.execute(
+                "SELECT coupons_total,first_buy_date,updated_at FROM tbank_coupons "
+                "WHERE portfolio_id=? AND figi='F-A'", (pid,),
+            ).fetchall()
+
+    async def post(self, url, payload, **kwargs):
+        if url.endswith("/GetAccounts"):
+            return httpx.Response(200, json={"accounts": [{"id": "account"}, {"id": "other"}]})
+        assert payload["accountId"] == "account"
+        if url.endswith("/GetPortfolio"):
+            return httpx.Response(200, json=data.snapshot)
+        assert payload["state"] == "OPERATION_STATE_EXECUTED"
+        assert url.endswith("/GetOperationsByCursor")
+        if data.journal is None:
+            return httpx.Response(503)
+        if "cursor" in payload:
+            assert payload["cursor"] == "page-2"
+            return httpx.Response(200, json=data.page2)
+        return httpx.Response(200, json=data.journal)
+
+    async def request(action="now", **fields):
+        path = "/tbank/sync/" + action
+        if action == "status":
+            return await client.get(path, params={"portfolio_id": pid}, headers=auth_headers)
+        return await client.post(path, json={"portfolio_id": pid, **fields}, headers=auth_headers)
+
+    async def sync():
+        response = await request()
+        assert response.status_code == 200
+        return response.json()
+
+    data.hold, data.coupons, data.request, data.sync = hold, coupons, request, sync
+    monkeypatch.setattr(tbank, "user_can_autosync", lambda _: True)
+    monkeypatch.setattr(tbank_sync_service, "decrypt_and_maybe_migrate", lambda _: ("synthetic", None))
+    monkeypatch.setattr(TBankService, "_post", post)
+    return data
+
+
+@pytest.mark.parametrize("case", [
+    "partial", "rebuy", "old_sale", "fraction", "missing_buy", "partial_fill",
+    "duplicate", "unknown", "same_time", "future", "wrong_account", "wrong_figi",
+    "unfinished_page", "empty_snapshot", "unpriced", "other_missing", "inconsistent_total",
+    "no_snapshot", "other_account", "same_ticker", "renamed", "no_checkpoint",
+    "no_fills", "cancelled", "repeated_cursor", "unavailable", "no_timezone", "bad_order",
+    "late_execution", "duplicate_position", "negative", "no_quantity", "old_window", "lost_coupon",
+    "empty_tail", "missing_cash_qty", "conflicting_instrument", "duplicate_fill", "missing_transfer_id",
+])
+async def test_unproven_sale_keeps_position_and_exact_coupon_row(broker, case):
+    b = broker
+    b.hold(10.000000001 if case == "fraction" else 10)
+    sell, buy, coupon = b.journal["items"]
+    if case == "partial":
+        b.journal["items"][0] = trade("SELL", -2, 4)
+    elif case == "rebuy":
+        b.journal["items"].insert(0, trade("BUY", -1, 2))
+    elif case == "old_sale":
+        b.journal["items"] = [trade("BUY", -5, id="rebuy"), buy, trade("SELL", -6), coupon]
+    elif case == "missing_buy":
+        b.journal["items"] = [sell, coupon]
+    elif case == "partial_fill":
+        sell.update(quantityDone="4", quantityRest="6")
+    elif case == "duplicate":
+        b.journal["items"].append(sell)
+    elif case == "unknown":
+        b.journal["items"].append(trade("INPUT_SECURITIES", -1))
+    elif case == "same_time":
+        first = trade("SELL", -2, 5)
+        b.journal["items"] = [buy, first, dict(first, id="second"), coupon]
+    elif case == "future":
+        sell["tradesInfo"] = {"trades": [{"date": trade("SELL", 1)["date"], "quantity": "10"}]}
+    elif case == "wrong_account":
+        sell["brokerAccountId"] = "other"
+    elif case == "wrong_figi":
+        sell["figi"] = "F-B"
+    elif case == "unfinished_page":
+        b.journal["hasNext"] = True
+    elif case == "empty_snapshot":
+        b.snapshot["positions"] = []
+    elif case == "unpriced":
+        b.snapshot["positions"].append(dict(position("A"), averagePositionPrice=None))
+    elif case == "other_missing":
+        b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
+    elif case == "inconsistent_total":
+        b.snapshot["totalAmountBonds"] = {"units": "1000"}
+    elif case == "no_snapshot":
+        b.snapshot.pop("positions")
+    elif case == "other_account":
+        b.snapshot["accountId"] = "other"
+    elif case == "same_ticker":
+        b.snapshot["positions"].append(dict(position("A"), figi="F-B"))
+    elif case == "renamed":
+        b.snapshot["positions"].append(dict(position("B"), figi="F-A"))
+    elif case == "no_checkpoint":
+        b.db.update_sync_status(b.pid, None, None)
+    elif case == "no_fills":
+        sell.pop("tradesInfo")
+    elif case == "cancelled":
+        sell["state"] = "OPERATION_STATE_CANCELED"
+    elif case == "repeated_cursor":
+        b.journal.update(hasNext=True, nextCursor="page-2")
+        b.page2 = {"items": [trade("BUY", -9)], "hasNext": True, "nextCursor": "page-2"}
+    elif case == "unavailable":
+        b.journal = None
+    elif case == "no_timezone":
+        sell["date"] = sell["date"].split("+")[0]
+    elif case == "bad_order":
+        sell["date"] = trade("SELL", -1)["date"]
+    elif case == "late_execution":
+        buy["tradesInfo"]["trades"][0]["date"] = trade("BUY", -1)["date"]
+    elif case == "duplicate_position":
+        b.snapshot["positions"] += [position("A"), position("A")]
+    elif case == "negative":
+        b.snapshot["positions"].append(dict(position("A"), quantity={"units": "-1"}))
+    elif case == "no_quantity":
+        sell.pop("quantity")
+    elif case == "old_window":
+        b.journal["items"][1] = trade("BUY", -6)
+    elif case == "lost_coupon":
+        b.journal["items"].remove(coupon)
+    elif case == "empty_tail":
+        b.journal.update(hasNext=True, nextCursor="page-2")
+        b.page2 = {"items": [], "hasNext": False}
+    elif case == "missing_cash_qty":
+        b.snapshot["positions"][0].pop("quantity")
+    elif case == "conflicting_instrument":
+        b.journal["items"].append(trade("BUY", -1, figi="F-DIFFERENT"))
+    elif case == "duplicate_fill":
+        sell["tradesInfo"]["trades"] = [
+            {"num": "42", "quantity": "5", "date": sell["date"]},
+            {"num": "42", "quantity": "5", "date": trade("SELL", -1)["date"]},
+        ]
+    elif case == "missing_transfer_id":
+        b.journal["items"].append(trade("INPUT_SECURITIES", -1, figi=""))
+    before = b.db.get_tbank_items(b.pid), b.coupons()
+    result = await b.sync()
+    assert (b.db.get_tbank_items(b.pid), b.coupons()) == before
+    status = (await b.request("status")).json()
+    if case in {"empty_snapshot", "no_snapshot", "other_account", "inconsistent_total",
+                "missing_cash_qty", "unpriced", "same_ticker", "renamed", "duplicate_position", "negative"}:
+        assert not result["ok"] and status["last_sync_error"]
+        assert not result["removed_candidates"] and not status["pending_removal"]
+    else:
+        assert "A" in result["removed_candidates"] and "A" in status["pending_removal"]
+
+
+@pytest.mark.parametrize("missing_field", ["averagePositionPrice", "ticker", "instrumentType"])
+async def test_raw_holding_after_rebuy_never_prompts_deletion(broker, missing_field):
+    b = broker
+    b.hold()
+    raw = position("A")
+    raw.pop(missing_field)
+    b.snapshot["positions"].append(raw)
+    b.journal["items"].insert(0, trade("BUY", -1))
+    b.journal["items"].append(trade("COUPON", -3, payment={"units": "5"}))
+    b.db.update_sync_status(b.pid, b.seen, "PENDING_REMOVAL:A")
+    before = b.db.get_tbank_items(b.pid), b.coupons()
+    assert raw["figi"] == "F-A" and int(raw["quantity"]["units"]) > 0
+    assert TBankService._positions_to_items([raw]) == []
+    result = await b.sync()
+    assert not result["removed_candidates"] and result["removed"] == 0
+    assert not result["ok"] and result["errors"] and result["sync_error"]
+    status = (await b.request("status")).json()
+    assert status["last_sync_error"] and not status["pending_removal"]
+    assert (await b.request("confirm-removal", tickers=["A"], confirm=True)).status_code == 409
+    assert (b.db.get_tbank_items(b.pid), b.coupons()) == before
+    assert b.db.get_sync_config(b.pid)["last_operations_sync_at"] == b.seen
+
+
+async def test_full_close_is_soft_scoped_and_replay_safe(broker):
+    b = broker
+    b.hold()
+    b.db.add_item("A", "bond", 3, 800, b.pid)
+    b.db.add_item("S", "stock", 1, 10, b.pid, source="tbank", figi="F-S")
+    before = b.coupons()
+    b.journal = {"items": [trade("SELL", -1, 4)], "hasNext": True, "nextCursor": "page-2"}
+    b.page2 = {"items": [trade("SELL", -2, 6), trade("COUPON", -5, payment={"units": "48"}),
+                         b.journal_buy], "hasNext": False}
+    result = await b.sync()
+    assert [i["ticker"] for i in b.db.get_tbank_items(b.pid)] == ["S"]
+    assert b.coupons() == before
+    assert result["removed"] == 1 and not result["removed_candidates"] and result["ok"]
+    assert (await b.sync())["removed"] == 0
+    assert b.coupons() == before
+    with b.db._connect() as conn:
+        rows = conn.execute("SELECT source,deleted_at IS NULL FROM portfolio_items "
+                            "WHERE portfolio_id=? AND ticker='A' ORDER BY id", (b.pid,)).fetchall()
+    assert rows == [("tbank", 0), ("manual", 1)]
+
+
+@pytest.mark.parametrize("action", ["now", "enable"])
+async def test_partial_write_keeps_two_rows_and_the_error_until_retry(broker, monkeypatch, action):
+    b = broker
+    b.snapshot["positions"] += [position(t) for t in "BCD"]
+    b.journal["items"] = []
+    original = b.db.add_item
+
+    def fail_one(**kwargs):
+        if kwargs["ticker"] == "C":
+            raise RuntimeError("synthetic write failure")
+        return original(**kwargs)
+
+    monkeypatch.setattr(b.db, "add_item", fail_one)
+    extra = dict(account_id="account", token="test-only-placeholder", bonds_only=True) if action == "enable" else {}
+    result = (await b.request(action, **extra)).json()
+    assert [i["ticker"] for i in b.db.get_tbank_items(b.pid)] == ["B", "D"]
+    assert result["added"] == 2 and not result["ok"]
+    assert result["errors"] == ["C"] and "C" in result["sync_error"]
+    assert (await b.request("status")).json()["last_sync_error"] == result["sync_error"]
+    monkeypatch.setattr(b.db, "add_item", original)
+    retry = await b.sync()
+    assert retry["ok"] and retry["added"] == 1 and not retry["errors"]
+    assert (await b.request("status")).json()["last_sync_error"] is None
+    assert len(b.db.get_tbank_items(b.pid)) == 3
+
+
+async def test_close_failure_rolls_back_whole_batch_and_reports_error(broker):
+    b = broker
+    b.hold()
+    b.db.add_item("B", "bond", 10, 800, b.pid, source="tbank", figi="F-B")
+    b.journal["items"] += [trade("BUY", -8, figi="F-B", ticker="B"),
+                           trade("SELL", -1, figi="F-B", ticker="B")]
+    before = b.db.get_tbank_items(b.pid), b.coupons()
+    with b.db._connect() as conn:
+        conn.execute(f"""CREATE TRIGGER fail_second_{b.pid} BEFORE UPDATE OF deleted_at ON portfolio_items
+                         WHEN OLD.portfolio_id={b.pid} AND OLD.ticker='B'
+                         BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END""")
+    result = await b.sync()
+    assert not result["ok"] and result["removed"] == 0 and result["errors"] == ["A", "B"]
+    assert (b.db.get_tbank_items(b.pid), b.coupons()) == before
+    status = (await b.request("status")).json()
+    assert status["pending_removal"] == ["A", "B"] and status["last_sync_error"]
+    assert (await b.request("confirm-removal", tickers=["B"], confirm=False)).is_success
+    status2 = (await b.request("status")).json()
+    assert status2["pending_removal"] == ["A"]
+    assert status2["last_sync_error"] == status["last_sync_error"] == result["sync_error"]
+
+
+async def test_manual_confirmation_is_scoped_to_pending_broker_rows(broker):
+    b = broker
+    b.hold()
+    b.db.add_item("A", "bond", 2, 99, b.pid)
+    b.journal["items"] = []
+    before = b.coupons()
+    assert (await b.sync())["removed_candidates"] == ["A"]
+    assert (await b.request("confirm-removal", tickers=["A", "B"], confirm=True)).status_code == 409
+    assert (await b.request("confirm-removal", tickers=["A"], confirm=True)).json()["removed"] == 1
+    assert (await b.request("confirm-removal", tickers=["A"], confirm=True)).status_code == 409
+    assert [i["source"] for i in b.db.get_items(b.pid)] == ["manual"]
+    assert b.coupons() == before
+
+
+async def test_reappeared_position_rejects_stale_confirmation_and_gets_new_coupon(broker):
+    b = broker
+    b.hold()
+    before = b.coupons()
+    b.journal["items"] = [b.journal_buy]
+    assert (await b.sync())["removed_candidates"] == ["A"]
+    assert b.coupons() == before
+    b.snapshot["positions"].append(position("A"))
+    b.journal["items"].append(trade("COUPON", -1, payment={"units": "58"}))
+    assert (await b.sync())["ok"]
+    assert (await b.request("confirm-removal", tickers=["A"], confirm=True)).status_code == 409
+    assert b.db.get_tbank_items(b.pid)[0]["quantity"] == 10
+    assert b.coupons()[0][0] == 58
+    after = b.coupons()
+    assert (await b.sync())["ok"] and b.coupons() == after
+
+
+@pytest.mark.parametrize(("account", "status"), [("unknown", 400), ("other", 409)])
+async def test_sync_cannot_switch_accounts(broker, account, status):
+    b = broker
+    b.hold()
+    before = b.db.get_tbank_items(b.pid), b.coupons()
+    response = await b.request("enable", token="test-only-placeholder", account_id=account, bonds_only=True)
+    assert response.status_code == status
+    assert b.db.get_sync_config(b.pid)["tbank_account_id"] == "account"
+    assert (b.db.get_tbank_items(b.pid), b.coupons()) == before
+
+
+async def test_incomplete_journal_never_replaces_active_coupons(broker):
+    b = broker
+    b.hold()
+    before = b.coupons()
+    b.snapshot["positions"].append(position("A"))
+    b.journal["items"] = [b.journal_buy, trade("COUPON", -1, payment={"units": "9"})]
+    result = await b.sync()
+    assert not result["ok"] and b.coupons() == before
+    assert b.db.get_sync_config(b.pid)["last_operations_sync_at"] == b.seen
+    b.journal.update(hasNext=True)
+    b.journal["items"][-1]["payment"]["units"] = "60"
+    assert not (await b.sync())["ok"] and b.coupons() == before

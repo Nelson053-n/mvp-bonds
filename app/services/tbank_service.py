@@ -4,8 +4,13 @@ Uses T-Bank REST API (no SDK). Token is passed per-request or decrypted from DB.
 """
 
 import asyncio
+import json
 import logging
+import re
 import ssl
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,7 +55,7 @@ def _ssl_context() -> ssl.SSLContext:
 _BASE = "https://invest-public-api.tbank.ru/rest"
 _ACCOUNTS_URL = f"{_BASE}/tinkoff.public.invest.api.contract.v1.UsersService/GetAccounts"
 _PORTFOLIO_URL = f"{_BASE}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPortfolio"
-_OPERATIONS_URL = f"{_BASE}/tinkoff.public.invest.api.contract.v1.OperationsService/GetOperations"
+_OPERATIONS_URL = f"{_BASE}/tinkoff.public.invest.api.contract.v1.OperationsService/GetOperationsByCursor"
 
 # Retries for transient network failures. Kept short: the sync loop runs every
 # 10 minutes, so a long backoff would just collide with the next cycle.
@@ -88,6 +93,84 @@ def _quotation(q: dict | None) -> float:
     if not q:
         return 0.0
     return int(q.get("units") or 0) + int(q.get("nano") or 0) / 1_000_000_000
+
+
+def _instant(value: str) -> datetime:
+    # Python 3.10 accepts only three or six subsecond digits. Tied fills
+    # after truncation are ambiguous and are left for review.
+    value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
+    when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        raise ValueError("Missing time zone")
+    return when
+
+
+def _covers_prior(data: dict, prior: dict) -> bool:
+    """An earlier known purchase or a lost payment indicates a truncated journal."""
+    if data.get("coupons", 0) < prior.get("coupons_total", 0):
+        return False
+    if not prior.get("first_buy_date"):
+        return True
+    try:
+        return _instant(data["first_buy"]) <= _instant(prior["first_buy_date"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: datetime) -> bool:
+    """Reconcile executed units at the previous observation and before this snapshot."""
+    try:
+        checkpoint = _instant(seen)
+        fills = {}
+        trade_ids = set()
+        for op in operations:
+            kind = op["operation_type"]
+            if kind in {"OPERATION_TYPE_COUPON", "OPERATION_TYPE_BROKER_FEE",
+                        "OPERATION_TYPE_TAX", "OPERATION_TYPE_BOND_TAX"}:
+                continue
+            if kind in {"OPERATION_TYPE_BUY", "OPERATION_TYPE_BUY_CARD"}:
+                sign = 1
+            elif kind in {"OPERATION_TYPE_SELL", "OPERATION_TYPE_SELL_CARD"}:
+                sign = -1
+            else:
+                return False  # Transfers, redemptions and unknown movements need review.
+            if (_TYPE_MAP.get(op["instrumentType"]) != item["instrument_type"]
+                    or op["ticker"] != item["ticker"]):
+                return False
+            qty = Decimal(op["quantity"])
+            if qty <= 0 or Decimal(op["quantityRest"]) != 0 or Decimal(op["quantityDone"]) != qty:
+                return False
+            # The order timestamp can precede execution, including across a sync.
+            order = _instant(op["date"])
+            executed = Decimal(0)
+            for trade in op["tradesInfo"]["trades"]:
+                if trade.get("num"):
+                    if trade["num"] in trade_ids:
+                        return False
+                    trade_ids.add(trade["num"])
+                when = _instant(trade["date"])
+                units = Decimal(trade["quantity"])
+                if units <= 0 or when in fills or when == checkpoint or not order <= when < snapshot:
+                    return False
+                fills[when] = sign * units
+                executed += units
+            if executed != qty:
+                return False
+
+        balance = Decimal(0)
+        local = Decimal(str(item["quantity"]))
+        after_checkpoint = False
+        for when, change in sorted(fills.items()):
+            if when > checkpoint:
+                if change > 0 or (not after_checkpoint and balance != local):
+                    return False
+                after_checkpoint = True
+            balance += change
+            if balance < 0:
+                return False
+        return after_checkpoint and balance == 0
+    except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
+        return False
 
 
 _shared_client: httpx.AsyncClient | None = None
@@ -200,7 +283,19 @@ class TBankService:
         resp = await self._post(_PORTFOLIO_URL, {"accountId": account_id})
         self._check_response(resp)
         data = resp.json()
-        positions = data.get("positions", [])
+        if not isinstance(data, dict):
+            return [], []
+        positions = data.get("positions")
+        if data.get("accountId") != account_id or not isinstance(positions, list) or not positions:
+            return [], []
+        for pos in positions:
+            if (not isinstance(pos, dict) or not pos.get("instrumentType")
+                    or not isinstance(pos.get("quantity"), dict)
+                    or not ("units" in pos["quantity"] or "nano" in pos["quantity"])):
+                return [], []
+        for field, kind in (("totalAmountBonds", "bond"), ("totalAmountShares", "share")):
+            if _money_value(data.get(field)) and not any(p["instrumentType"] == kind for p in positions):
+                return [], []
         cash: list[dict] = []
         for pos in positions:
             if pos.get("instrumentType") != "currency":
@@ -211,43 +306,45 @@ class TBankService:
             ticker = (pos.get("ticker") or "").upper()
             currency = ticker[:3] if len(ticker) >= 3 else ""
             if not currency:
-                continue
+                return [], []
             cash.append({"currency": currency, "amount": round(amount, 2)})
         return positions, cash
 
     async def get_operations(self, account_id: str, from_date: str, to_date: str) -> list[dict]:
-        """Return executed operations in [from_date, to_date] (RFC3339).
-
-        Each item: {figi, date, operation_type, payment}. payment is signed RUB
-        (MoneyValue units/nano); coupons come back positive.
-        """
-        resp = await self._post(
-            _OPERATIONS_URL,
-            {
-                "accountId": account_id,
-                "from": from_date,
-                "to": to_date,
-                "state": "OPERATION_STATE_EXECUTED",
-            },
-            timeout=30,
-        )
-        self._check_response(resp)
+        """Only a complete, account-scoped journal can replace absolute coupon totals."""
+        payload = {"accountId": account_id, "from": from_date, "to": to_date,
+                   "state": "OPERATION_STATE_EXECUTED", "limit": 1000, "withoutTrades": False}
+        cursors, ids = set(), set()
         out: list[dict] = []
-        for op in resp.json().get("operations", []):
-            out.append({
-                "figi": op.get("figi") or "",
-                "date": op.get("date") or "",
-                "operation_type": op.get("operationType") or "",
-                "payment": _money_value(op.get("payment")),
-            })
-        return out
+        while True:
+            resp = await self._post(_OPERATIONS_URL, payload, timeout=30)
+            self._check_response(resp)
+            page = resp.json()
+            if not isinstance(page.get("items"), list) or (cursors and not page["items"]):
+                raise TBankError("Нет списка операций Т-Банка")
+            for op in page["items"]:
+                if (op.get("brokerAccountId") != account_id or op.get("state") != payload["state"]
+                        or not op.get("id") or op["id"] in ids or not op.get("type")
+                        or (not op.get("figi") and op["type"].startswith((
+                            "OPERATION_TYPE_BUY", "OPERATION_TYPE_SELL",
+                            "OPERATION_TYPE_INPUT_SECURITIES", "OPERATION_TYPE_OUTPUT_SECURITIES",
+                        )))):
+                    raise TBankError("Не удалось сверить операции Т-Банка")
+                ids.add(op["id"])
+                out.append({**op, "operation_type": op["type"], "payment": _money_value(op.get("payment"))})
+            if page.get("hasNext") is False:
+                return out
+            cursor = page.get("nextCursor")
+            if page.get("hasNext") is not True or not page["items"] or not cursor or cursor in cursors:
+                raise TBankError("Неполная история операций Т-Банка")
+            cursors.add(cursor)
+            payload["cursor"] = cursor
 
     @staticmethod
     def _operations_to_coupons_and_buys(operations: list[dict]) -> dict[str, dict]:
         """Aggregate operations by figi → {coupons, first_buy, has_sell, last_sell}.
 
-        has_sell/last_sell let the sync tell an actual sale (position legitimately
-        gone) apart from a position that merely vanished from a flaky API response.
+        Historical sale flags are descriptive only. They do not establish a zero balance.
         """
         agg: dict[str, dict] = {}
         for op in operations:
@@ -327,139 +424,140 @@ class TBankService:
         bonds_only: bool,
         storage: "StorageService",
     ) -> dict:
-        """Sync T-Bank positions into an existing portfolio.
-
-        Returns {added, updated, removed_candidates, errors, cash}.
-        New/changed positions are written to DB. Disappeared positions are
-        returned as removed_candidates — NOT auto-deleted.
-        Cash balance (list of {currency, amount}) is persisted on the sync row.
-        """
-        import json
-
+        """Sync unambiguous positions. Only a reconciled full exit can close a row."""
         from app.services.cache_service import cache_service
 
-        # Fetch live positions + cash from broker
-        try:
-            positions, cash = await self.get_portfolio_full(account_id)
-            api_items = self._positions_to_items(positions)
-        except TBankError:
-            raise
-        except Exception as exc:
-            raise TBankError(f"Ошибка получения позиций: {exc}") from exc
+        cfg = storage.get_sync_config(portfolio_id)
+        if (not cfg or not cfg["sync_enabled"] or cfg["tbank_account_id"] != account_id
+                or cfg["bonds_only"] != bonds_only):
+            raise TBankError("Параметры синхронизации изменились")
 
-        # Persist cash snapshot (always, even if empty)
-        try:
-            storage.update_sync_cash(portfolio_id, json.dumps(cash, ensure_ascii=False))
-        except Exception as exc:
-            logger.warning("update_sync_cash failed for portfolio_id=%d: %s", portfolio_id, exc)
+        def current_items():
+            return [i for i in storage.get_tbank_items(portfolio_id)
+                    if not bonds_only or i["instrument_type"] == "bond"]
 
-        if bonds_only:
-            api_items = [i for i in api_items if i["instrument_type"] == "bond"]
+        db_items = current_items()
+        snapshot = datetime.now(timezone.utc)
+        positions, cash = await self.get_portfolio_full(account_id)
+        if not positions:
+            return {"added": 0, "updated": 0, "removed": 0, "cash": [],
+                    "removed_candidates": [],
+                    "errors": ["неполный ответ по счёту"]}
 
-        # Index API positions by (ticker, instrument_type)
-        api_map: dict[tuple[str, str], dict] = {
-            (i["ticker"], i["instrument_type"]): i for i in api_items
-        }
-
-        # Current T-Bank positions in DB
-        db_items = storage.get_tbank_items(portfolio_id)
-        db_map: dict[tuple[str, str], dict] = {
-            (i["ticker"], i["instrument_type"]): i for i in db_items
-        }
-
-        added = 0
-        updated = 0
+        api_items = [i for i in self._positions_to_items(positions)
+                     if not bonds_only or i["instrument_type"] == "bond"]
         errors: list[str] = []
-        removed_candidates: list[str] = []
-
-        # Process API positions
-        for key, api_item in api_map.items():
-            db_item = db_map.get(key)
-            try:
-                if db_item is None:
-                    # New position
-                    storage.add_item(
-                        ticker=api_item["ticker"],
-                        instrument_type=api_item["instrument_type"],
-                        quantity=api_item["quantity"],
-                        purchase_price=api_item["purchase_price"],
-                        portfolio_id=portfolio_id,
-                        source="tbank",
-                        figi=api_item.get("figi"),
-                    )
-                    added += 1
-                elif (
-                    abs(db_item["quantity"] - api_item["quantity"]) > 1e-6
-                    or abs(db_item["purchase_price"] - api_item["purchase_price"]) > 0.01
-                    or (not db_item.get("figi") and api_item.get("figi"))
-                ):
-                    # Quantity / price changed, or figi not yet stored — sync from API
-                    storage.update_item(
-                        item_id=db_item["id"],
-                        portfolio_id=portfolio_id,
-                        quantity=api_item["quantity"],
-                        purchase_price=api_item["purchase_price"],
-                        figi=api_item.get("figi"),
-                    )
-                    updated += 1
-            except Exception as exc:
-                logger.warning("sync_portfolio: error processing %s: %s", key, exc)
-                errors.append(api_item["ticker"])
-
-        # Realized coupons + sell facts from the operations journal. Fetched BEFORE
-        # handling disappeared positions so we can tell a real sale apart from a
-        # position that merely fell out of a flaky GetPortfolio response.
-        # (best-effort: never fail the sync on a journal error)
-        agg: dict[str, dict] = {}
+        journal = defaultdict(list)
+        journal_figis = defaultdict(set)
+        totals = {}
+        until = datetime.now(timezone.utc)
         try:
-            from datetime import datetime, timezone
-            now_dt = datetime.now(timezone.utc)
-            # Always re-fetch the full window: coupon totals are absolute sums per figi,
-            # and the window is bounded (T-Bank keeps ~3 years of operations).
-            from_date = now_dt.replace(year=now_dt.year - 5).isoformat()
-            to_date = now_dt.isoformat()
-            operations = await self.get_operations(account_id, from_date, to_date)
-            agg = self._operations_to_coupons_and_buys(operations)
-            for figi, data in agg.items():
-                storage.upsert_tbank_coupons(
-                    portfolio_id, figi, data["coupons"], data.get("first_buy")
-                )
-            storage.update_operations_sync_at(portfolio_id, to_date)
-            cache_service.invalidate(portfolio_id)
-        except Exception as exc:
-            logger.warning(
-                "sync_portfolio: operations journal fetch failed for portfolio_id=%d: %s",
-                portfolio_id, exc,
+            operations = await self.get_operations(
+                account_id, (snapshot - timedelta(days=5 * 365)).isoformat(), until.isoformat(),
             )
+            for op in operations:
+                journal[op.get("figi")].append(op)
+                if op.get("ticker"):
+                    journal_figis[op["ticker"].upper()].add(op.get("figi"))
+            totals = self._operations_to_coupons_and_buys(operations)
+        except Exception as exc:
+            logger.warning("T-Bank journal unavailable for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
+            errors.append("история операций")
 
-        # Positions present in DB but gone from broker. If the journal confirms a
-        # SELL for that figi, the position was genuinely closed → auto-remove it
-        # (and drop its coupon record) so it stops counting as phantom profit.
-        # Without a confirmed sale we keep the old conservative behaviour: report
-        # it as a removal candidate for the user to confirm.
-        removed = 0
-        for key, db_item in db_map.items():
-            if key in api_map:
+        # No writes before the broker round trips finish. A stale response must
+        # not apply to a disabled/reconfigured account or an edited position.
+        if cfg != storage.get_sync_config(portfolio_id) or db_items != current_items():
+            raise TBankError("Портфель изменился во время сверки. Повторите синхронизацию")
+
+        db_map = {i["ticker"]: i for i in db_items}
+        raw = [p for p in positions if p["instrumentType"] == "bond"
+               or (not bonds_only and p["instrumentType"] == "share")]
+        tickers = Counter((p.get("ticker") or "").upper() for p in raw)
+        figis = Counter(p.get("figi") for p in positions)
+        db_tickers = Counter(i["ticker"] for i in db_items)
+        db_figis = Counter(i["figi"] for i in db_items)
+        added = updated = removed = 0
+        present = set()
+        previous = storage.get_tbank_coupons(portfolio_id)
+        for item in api_items:
+            ticker, figi = item["ticker"], item["figi"]
+            old = db_map.get(ticker)
+            if (not figi or tickers[ticker] != 1 or figis[figi] != 1 or db_tickers[ticker] > 1
+                    or db_figis[figi] > 1 or (db_figis[figi] and (not old or old["figi"] != figi))
+                    or (old and (old["instrument_type"] != item["instrument_type"]
+                                 or old["figi"] not in (None, "", figi)))):
+                errors.append(ticker)
                 continue
-            figi = db_item.get("figi")
-            sold = bool(figi and agg.get(figi, {}).get("has_sell"))
-            if sold:
-                try:
-                    storage.delete_item(db_item["id"], portfolio_id)
-                    storage.delete_tbank_coupons(portfolio_id, figi)
-                    removed += 1
-                    logger.info(
-                        "AUDIT tbank_sync auto-removed sold position: portfolio_id=%d ticker=%s figi=%s",
-                        portfolio_id, db_item["ticker"], figi,
-                    )
-                except Exception as exc:
-                    logger.warning("sync_portfolio: failed to remove sold %s: %s", db_item["ticker"], exc)
-                    removed_candidates.append(db_item["ticker"])
-            else:
-                removed_candidates.append(db_item["ticker"])
+            present.add(ticker)
+            try:
+                if old is None:
+                    storage.add_item(**item, portfolio_id=portfolio_id, source="tbank")
+                    added += 1
+                elif (old["quantity"] != item["quantity"] or not old["figi"]
+                      or abs(old["purchase_price"] - item["purchase_price"]) > 0.01):
+                    if not storage.update_item(old["id"], portfolio_id, item["quantity"],
+                                               item["purchase_price"], figi=figi):
+                        errors.append(ticker)
+                        continue
+                    updated += 1
 
-        if added > 0 or updated > 0 or removed > 0:
-            cache_service.invalidate(portfolio_id)
+                # Never replay a sold/missing FIGI or shrink a known total when
+                # the rolling history window no longer includes earlier payments.
+                data = totals.get(figi)
+                if data:
+                    prior = previous.get(figi, {})
+                    if not _covers_prior(data, prior):
+                        errors.append(ticker)
+                        continue
+                    if (data["coupons"], data["first_buy"]) != (prior.get("coupons_total"), prior.get("first_buy_date")):
+                        storage.upsert_tbank_coupons(portfolio_id, figi, data["coupons"], data["first_buy"])
+            except Exception as exc:
+                logger.warning("T-Bank write failed for %s: %s", ticker, type(exc).__name__)
+                errors.append(ticker)
+
+        # A row skipped by the converter is still present at the broker. Never
+        # offer to delete it, even if a previous sync had requested confirmation.
+        missing = []
+        for item in db_items:
+            ticker, figi = item["ticker"], item["figi"]
+            if ticker in present:
+                continue
+            if tickers[ticker] or (figi and figis[figi]):
+                if ticker not in errors:
+                    errors.append(ticker)
+                continue
+            missing.append(item)
+        if len(raw) != len(api_items) and not errors:
+            errors.append("неполные данные по бумагам")
+        # A filtered raw row, an unexplained second omission or any partial
+        # write makes the snapshot unsafe for *all* automatic removals.
+        if (missing and not errors
+                and not cfg["last_sync_error"] and cfg["last_operations_sync_at"] and cfg["last_sync_at"]
+                and all(i["figi"]
+                        and db_tickers[i["ticker"]] == db_figis[i["figi"]] == 1
+                        and journal_figis[i["ticker"]] == {i["figi"]}
+                        and _covers_prior(totals.get(i["figi"], {}), previous.get(i["figi"], {}))
+                        and _confirmed_close(i, journal[i["figi"]], cfg["last_sync_at"], snapshot)
+                        for i in missing)):
+            try:
+                removed = storage.close_tbank_items(cfg, missing)
+                missing = []
+            except Exception as exc:
+                logger.warning("T-Bank close failed for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
+                errors.extend(i["ticker"] for i in missing)
+
+        if not missing and not errors:
+            try:
+                storage.update_sync_cash(portfolio_id, json.dumps(cash, ensure_ascii=False))
+            except Exception:
+                errors.append("остаток средств")
+        if not errors:
+            try:
+                storage.update_operations_sync_at(portfolio_id, until.isoformat())
+            except Exception:
+                errors.append("время сверки операций")
+        cache_service.invalidate(portfolio_id)
+        removed_candidates = sorted({i["ticker"] for i in missing})
 
         logger.info(
             "AUDIT tbank_sync: portfolio_id=%d added=%d updated=%d removed=%d removed_candidates=%d errors=%d",

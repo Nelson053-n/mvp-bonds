@@ -48,9 +48,8 @@
       navBtns.forEach(b => b.addEventListener('click', () => {
         if (!b.dataset.panel) return;  // plain links (e.g. /bond catalog) navigate on their own
         showPanel(b.dataset.panel);
-        if (b.dataset.panel === 'panel-io' && window._loadTbankSyncStatus) {
-          const pid = parseInt(localStorage.getItem('mvp_active_portfolio_id') || '0', 10);
-          if (pid) window._loadTbankSyncStatus(pid);
+        if (b.dataset.panel === 'panel-settings' && document.querySelector('[data-stab="stab-io"].stab-active')) {
+          window._loadTbankSyncStatus(portfolioId);
         }
       }));
       document.querySelector('.topbar-brand').addEventListener('click', () => showPanel('panel-table'));
@@ -4275,12 +4274,12 @@
             const summary = calculateSummary(tableRows);
             updateStatCards(summary);
           }).catch(err => console.error('Failed to update totals:', err));
-          // Check for sold positions that need user action
+          // Check for positions that need reconciliation
           checkPendingRemovalBanner(portfolioId).catch(() => {});
         }
       }
 
-      // ── SOLD-POSITION BANNER ──────────────────────────────────────
+      // ── T-BANK RECONCILIATION ─────────────────────────────────────
       const _soldBanner     = document.getElementById('sold-banner');
       const _soldBannerList = document.getElementById('sold-banner-list');
 
@@ -4290,13 +4289,14 @@
           const r = await apiFetch(`/tbank/sync/status?portfolio_id=${pid}`);
           if (!r.ok) { _soldBanner.style.display = 'none'; return; }
           const s = await r.json();
+          if (portfolioId !== pid) return;
           if (!s.enabled || !s.pending_removal || s.pending_removal.length === 0) {
             _soldBanner.style.display = 'none';
             return;
           }
           _soldBanner._pid     = pid;
           _soldBanner._tickers = s.pending_removal;
-          _soldBannerList.textContent = 'Исчезли из брокера: ' + s.pending_removal.join(', ');
+          _soldBannerList.textContent = 'Закрытие не подтверждено. Позиции сохранены в BondAI — ' + s.pending_removal.join(', ');
           _soldBanner.style.display = '';
         } catch (_) {
           _soldBanner.style.display = 'none';
@@ -4306,7 +4306,7 @@
       document.getElementById('sold-banner-sync-btn').addEventListener('click', async () => {
         const pid     = _soldBanner._pid;
         const tickers = _soldBanner._tickers || [];
-        if (!pid || !tickers.length) return;
+        if (!pid || pid !== portfolioId || !tickers.length) return;
         const btn = document.getElementById('sold-banner-sync-btn');
         btn.disabled = true;
         btn.textContent = 'Удаляю…';
@@ -4322,10 +4322,12 @@
             _soldBanner.style.display = 'none';
             syncTableFromServer().catch(() => {});
           } else {
-            btn.disabled = false; btn.textContent = 'Привести к виду брокера';
+            setStatus(tableStatusEl, res.detail || 'Обновите портфель и повторите сверку', true);
           }
         } catch (_) {
-          btn.disabled = false; btn.textContent = 'Привести к виду брокера';
+          setStatus(tableStatusEl, 'Не удалось подтвердить удаление', true);
+        } finally {
+          btn.disabled = false; btn.textContent = 'Удалить из портфеля';
         }
       });
 
@@ -4333,7 +4335,7 @@
         const pid     = _soldBanner._pid;
         const tickers = _soldBanner._tickers || [];
         _soldBanner.style.display = 'none';
-        if (!pid || !tickers.length) return;
+        if (!pid || pid !== portfolioId || !tickers.length) return;
         try {
           await apiFetch('/tbank/sync/confirm-removal', {
             method: 'POST',
@@ -4575,17 +4577,22 @@
           if (!tickers || tickers.length === 0) { tbankRemovalModal.style.display = 'none'; return; }
           _pendingRemovalTickers = tickers;
           _currentSyncPortfolioId = portfolioId;
-          tbankRemovalList.textContent = 'Исчезли из брокера: ' + tickers.join(', ');
+          tbankRemovalList.textContent = 'Закрытие не подтверждено. Позиции сохранены в BondAI — ' + tickers.join(', ');
           tbankRemovalModal.style.display = '';
         }
 
         async function loadTbankSyncStatus(portfolioId) {
-          if (!portfolioId) { tbankSyncStatusBox.style.display = 'none'; tbankSyncNowBtn.style.display = 'none'; return; }
           _currentSyncPortfolioId = portfolioId;
+          _pendingRemovalTickers = [];
+          tbankRemovalModal.style.display = 'none';
+          tbankSyncStatusBox.style.display = 'none';
+          tbankSyncNowBtn.style.display = 'none';
+          if (!portfolioId) return;
           try {
             const r = await apiFetch('/tbank/sync/status?portfolio_id=' + portfolioId);
-            if (!r.ok) { tbankSyncStatusBox.style.display = 'none'; return; }
+            if (!r.ok) return;
             const s = await r.json();
+            if (portfolioId !== _currentSyncPortfolioId) return;
             if (!s.enabled) {
               tbankAutosyncCb.checked = false;
               tbankSyncStatusBox.style.display = 'none';
@@ -4595,7 +4602,7 @@
             }
             tbankAutosyncCb.checked = true;
             let statusText = 'Токен: ' + (s.masked_token || '?') + ' · Счёт: ' + (s.account_id || '?');
-            if (s.last_sync_at) statusText += ' · Синхр. ' + _relativeTime(s.last_sync_at);
+            if (s.last_sync_at) statusText += ' · Последняя попытка ' + _relativeTime(s.last_sync_at);
             if (s.last_sync_error) statusText += ' · ⚠ ' + s.last_sync_error;
             tbankSyncStatusBox.textContent = statusText;
             tbankSyncStatusBox.style.display = '';
@@ -4707,7 +4714,7 @@
             let msg = t('io.tbankImportSuccess').replace('{name}', res.portfolio_name).replace('{n}', res.added);
             if (res.errors > 0) msg += ' ' + t('io.importErrors').replace('{n}', res.errors);
 
-            // If autosync is checked, enable sync on the new portfolio
+            let syncError = '';
             if (tbankAutosyncCb.checked) {
               try {
                 const sr = await apiFetch('/tbank/sync/enable', {
@@ -4715,13 +4722,17 @@
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ portfolio_id: res.portfolio_id, token, account_id, bonds_only: bondsOnly }),
                 });
-                if (sr.ok) {
+                const sync = await sr.json();
+                if (sr.ok && sync.ok) {
                   msg += ' · Автосинхронизация включена';
+                } else {
+                  syncError = sync.sync_error || sync.detail || 'Проверьте состояние синхронизации';
                 }
-              } catch (_) {}
+              } catch (_) { syncError = 'Не удалось проверить состояние синхронизации'; }
             }
 
-            setStatus(tbankStatusEl, msg, res.errors > 0);
+            if (syncError) msg += ' · ' + syncError;
+            setStatus(tbankStatusEl, msg, res.errors > 0 || !!syncError);
             resetTbankUI();
             await loadPortfolios();
             updatePortfolioSelector();
@@ -4751,24 +4762,24 @@
 
         // Sync now button
         tbankSyncNowBtn.addEventListener('click', async () => {
-          if (!_currentSyncPortfolioId) return;
+          const pid = _currentSyncPortfolioId;
+          if (!pid || pid !== portfolioId) return;
           tbankSyncNowBtn.disabled = true;
           setStatus(tbankStatusEl, 'Синхронизация...');
           try {
             const r = await apiFetch('/tbank/sync/now', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ portfolio_id: _currentSyncPortfolioId }),
+              body: JSON.stringify({ portfolio_id: pid }),
             });
             const res = await r.json();
+            if (pid !== _currentSyncPortfolioId || pid !== portfolioId) return;
             if (!r.ok) throw new Error(res.detail || 'Ошибка синхронизации');
-            let msg = 'Синхронизировано: +' + res.added + ' новых, ' + res.updated + ' обновлено';
+            let msg = 'Добавлено ' + res.added + ', обновлено ' + res.updated + ', закрыто ' + res.removed;
+            if (res.sync_error) msg += ' · ' + res.sync_error;
             if (res.skipped) msg = 'Синхронизация уже выполняется';
-            setStatus(tbankStatusEl, msg);
-            await loadTbankSyncStatus(_currentSyncPortfolioId);
-            if (res.removed_candidates && res.removed_candidates.length > 0) {
-              _showRemovalModal(res.removed_candidates, _currentSyncPortfolioId);
-            }
+            setStatus(tbankStatusEl, msg, !!res.sync_error);
+            await loadTbankSyncStatus(pid);
             // Refresh table
             syncTableFromServer().catch(() => {});
           } catch (err) {
@@ -4780,7 +4791,7 @@
 
         // Removal modal buttons
         tbankRemovalKeepBtn.addEventListener('click', async () => {
-          if (!_currentSyncPortfolioId) return;
+          if (!_currentSyncPortfolioId || _currentSyncPortfolioId !== portfolioId) return;
           try {
             await apiFetch('/tbank/sync/confirm-removal', {
               method: 'POST',
@@ -4793,7 +4804,7 @@
         });
 
         tbankRemovalDeleteBtn.addEventListener('click', async () => {
-          if (!_currentSyncPortfolioId) return;
+          if (!_currentSyncPortfolioId || _currentSyncPortfolioId !== portfolioId) return;
           try {
             const r = await apiFetch('/tbank/sync/confirm-removal', {
               method: 'POST',
@@ -4804,6 +4815,8 @@
             if (r.ok) {
               setStatus(tbankStatusEl, 'Удалено ' + res.removed + ' позиций из портфеля');
               syncTableFromServer().catch(() => {});
+            } else {
+              setStatus(tbankStatusEl, res.detail || 'Обновите портфель и повторите сверку', true);
             }
           } catch (_) {}
           tbankRemovalModal.style.display = 'none';
@@ -7900,6 +7913,7 @@
           const target = document.getElementById(btn.dataset.stab);
           if (target) target.style.display = 'block';
           if (btn.dataset.stab === 'stab-portfolios') settingsLoadPortfolios();
+          if (btn.dataset.stab === 'stab-io') window._loadTbankSyncStatus(portfolioId);
           if (btn.dataset.stab === 'stab-account') settingsLoadAccount();
           if (btn.dataset.stab === 'stab-support') loadMySupport();
         });

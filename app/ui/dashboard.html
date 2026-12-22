@@ -129,15 +129,15 @@
           <div id="table-status" class="status"></div>
         </div>
 
-        <!-- Sync sold-position banner -->
+        <!-- T-Bank reconciliation -->
         <div id="sold-banner" style="display:none;background:rgba(220,38,38,.08);border:1px solid rgba(220,38,38,.3);border-radius:var(--radius);padding:12px 16px;margin-bottom:10px;">
           <div style="display:flex;align-items:flex-start;gap:12px;">
             <span style="font-size:18px;line-height:1;">⚠️</span>
             <div style="flex:1;min-width:0;">
-              <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:4px;">Бумаги проданы у брокера</div>
+              <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:4px;">Сверьте позиции с Т-Банком</div>
               <div id="sold-banner-list" style="font-size:12px;color:var(--text-muted);margin-bottom:10px;word-break:break-word;"></div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button id="sold-banner-sync-btn" class="btn" style="font-size:12px;height:28px;padding:0 12px;background:var(--red-600);border-color:var(--red-600);">Привести к виду брокера</button>
+                <button id="sold-banner-sync-btn" class="btn" style="font-size:12px;height:28px;padding:0 12px;background:var(--red-600);border-color:var(--red-600);">Удалить из портфеля</button>
                 <button id="sold-banner-keep-btn" class="btn btn-secondary" style="font-size:12px;height:28px;padding:0 12px;">Оставить</button>
               </div>
             </div>
@@ -882,7 +882,7 @@
 
                 <!-- Removal confirmation modal -->
                 <div id="tbank-removal-modal" style="display:none;background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius);padding:14px;margin-top:4px;">
-                  <div style="font-size:13px;font-weight:600;margin-bottom:8px;">Бумаги исчезли из брокера</div>
+                  <div style="font-size:13px;font-weight:600;margin-bottom:8px;">Сверьте позиции с Т-Банком</div>
                   <div id="tbank-removal-list" style="font-size:12px;color:var(--text-muted);margin-bottom:12px;"></div>
                   <div style="display:flex;gap:8px;">
                     <button class="btn btn-secondary" id="tbank-removal-keep-btn" style="font-size:12px;">Оставить</button>
@@ -1752,7 +1752,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=175"></script>
+    <script src="/static/app.js?v=176"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

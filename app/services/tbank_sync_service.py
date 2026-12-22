@@ -24,12 +24,24 @@ _PENDING_REMOVAL_PREFIX = "PENDING_REMOVAL:"
 _SYNC_LOCK_TTL_SECONDS = 600
 
 
+def sync_status_message(error: str | None, pending: list[str]) -> str | None:
+    """Keep failures first so the background retry policy still sees them."""
+    if not pending:
+        return error
+    return (error + "\n" if error else "") + _PENDING_REMOVAL_PREFIX + ",".join(pending)
+
+
+def sync_error_text(status: str | None) -> str | None:
+    if not status or status.startswith(_PENDING_REMOVAL_PREFIX):
+        return None
+    return status.partition("\n" + _PENDING_REMOVAL_PREFIX)[0]
+
+
 def parse_pending_removal(last_sync_error: str | None) -> list[str]:
-    """Extract tickers from a PENDING_REMOVAL: prefixed error string."""
-    if not last_sync_error or not last_sync_error.startswith(_PENDING_REMOVAL_PREFIX):
+    pending = (last_sync_error or "").rsplit("\n", 1)[-1]
+    if not pending.startswith(_PENDING_REMOVAL_PREFIX):
         return []
-    payload = last_sync_error[len(_PENDING_REMOVAL_PREFIX):]
-    return [t.strip() for t in payload.split(",") if t.strip()]
+    return [t.strip() for t in pending[len(_PENDING_REMOVAL_PREFIX):].split(",") if t.strip()]
 
 
 def _is_auth_error(message: str) -> bool:
@@ -102,12 +114,13 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
 
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        # If there are removed candidates, store them in last_sync_error with special prefix
-        if result["removed_candidates"]:
-            error_str = _PENDING_REMOVAL_PREFIX + ",".join(result["removed_candidates"])
-            storage_service.update_sync_status(portfolio_id, now_iso, error_str)
-        else:
-            storage_service.update_sync_status(portfolio_id, now_iso, None)
+        error = None
+        if result.get("errors"):
+            error = "Синхронизация не завершена. Проверьте " + ", ".join(result["errors"])
+            result["sync_error"] = error
+        storage_service.update_sync_status(
+            portfolio_id, now_iso, sync_status_message(error, result["removed_candidates"]),
+        )
 
         return result
 

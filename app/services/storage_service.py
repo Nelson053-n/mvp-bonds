@@ -1841,25 +1841,41 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             for row in rows
         ]
 
-    def soft_delete_tbank_items(self, portfolio_id: int, tickers: list[str]) -> int:
-        """Soft-delete tbank items by ticker list. Returns count deleted."""
+    def close_tbank_items(
+        self, cfg: dict, items: list[dict], *, resolve: bool = False, remaining_error: str | None = None,
+    ) -> int:
+        """Soft-close an unchanged batch atomically. Coupon history belongs to the account."""
         from datetime import datetime, timezone
-        if not tickers:
-            return 0
+
+        pid = cfg["portfolio_id"]
+        self.assert_legacy_position_write(pid)
         now = datetime.now(timezone.utc).isoformat()
-        placeholders = ",".join("?" * len(tickers))
         with self._connect() as conn:
-            cursor = conn.execute(
-                f"""
-                UPDATE portfolio_items
-                SET deleted_at = ?
-                WHERE portfolio_id = ? AND ticker IN ({placeholders})
-                      AND deleted_at IS NULL
-                """,
-                (now, portfolio_id, *tickers),
-            )
-            conn.commit()
-            return cursor.rowcount
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                """SELECT 1 FROM portfolio_sync
+                   WHERE portfolio_id=? AND tbank_account_id=? AND sync_enabled=1 AND bonds_only=?
+                     AND last_sync_at IS ? AND last_sync_error IS ?""",
+                (pid, cfg["tbank_account_id"], cfg["bonds_only"], cfg["last_sync_at"], cfg["last_sync_error"]),
+            ).fetchone()
+            if not current or (resolve and conn.execute(
+                "SELECT 1 FROM sync_locks WHERE portfolio_id=?", (pid,),
+            ).fetchone()):
+                raise ValueError("Состояние сверки изменилось")
+            for item in items:
+                changed = conn.execute(
+                    """UPDATE portfolio_items SET deleted_at=?
+                       WHERE id=? AND portfolio_id=? AND source='tbank' AND deleted_at IS NULL
+                         AND ticker=? AND instrument_type=? AND figi IS ? AND quantity=? AND purchase_price=?""",
+                    (now, item["id"], pid, item["ticker"], item["instrument_type"],
+                     item["figi"], item["quantity"], item["purchase_price"]),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError("Позиция изменилась во время сверки")
+            if resolve:
+                conn.execute("UPDATE portfolio_sync SET last_sync_error=? WHERE portfolio_id=?",
+                             (remaining_error, pid))
+        return len(items)
 
     # ── Benchmark snapshots ─────────────────────────────────────────
     def upsert_benchmark_snapshot(self, benchmark: str, snapshot_date: str, value: float) -> None:
