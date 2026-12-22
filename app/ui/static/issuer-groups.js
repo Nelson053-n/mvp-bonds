@@ -11,6 +11,7 @@ function showIssuerGroups(data) {
   const fields = data.issuers.map(issuer => {
     const label = document.createElement('label');
     const input = document.createElement('input');
+    input.className = 'input';
     input.type = 'text'; input.maxLength = 60; input.placeholder = 'Название группы';
     label.append(issuer.name + ' · ' + issuer.tickers.join(', ') + ' ', input);
     editor.append(label);

@@ -60,12 +60,13 @@ const alertJournal = (() => {
     el('alert-close-all').onclick = () => dismiss(active);
     function line(target, text, color, item) {
       const row = document.createElement('div');
-      row.style.cssText = 'display:flex;align-items:flex-start;gap:10px;padding:8px 0;font-size:13px;line-height:1.55;white-space:pre-line;overflow-wrap:anywhere';
+      row.className = 'alert-journal-row';
       const body = document.createElement('span'); body.textContent = text;
-      body.style.cssText = 'flex:1;min-width:0;padding-left:10px;border-left:3px solid ' + color;
+      body.className = 'alert-journal-text';
+      body.style.borderLeftColor = color;
       row.append(body);
       if (item) {
-        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn btn-secondary';
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn btn-secondary alert-journal-dismiss';
         btn.textContent = 'Закрыть'; btn.onclick = () => dismiss([item]); row.append(btn);
       }
       target.append(row);

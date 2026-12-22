@@ -1,13 +1,13 @@
-const CACHE_NAME = 'bond-ai-v173';
+const CACHE_NAME = 'bond-ai-v175';
 const STATIC_ASSETS = [
   '/manifest.json',
   '/static/translations.js?v=151',
-  '/static/styles.css?v=151',
+  '/static/styles.css?v=175',
   '/static/cashflow.js?v=154',
-  '/static/issuer-groups.js?v=170',
+  '/static/issuer-groups.js?v=174',
   '/static/yield-alerts.js?v=173',
-  '/static/alert-journal.js?v=173',
-  '/static/app.js?v=173',
+  '/static/alert-journal.js?v=175',
+  '/static/app.js?v=175',
   '/static/accounting.js?v=171',
 ];
 

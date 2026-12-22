@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/styles.css?v=151">
+    <link rel="stylesheet" href="/static/styles.css?v=175">
     <style>
       #test-mode-card[hidden], #test-mode-card [hidden] { display: none !important; }
       #test-mode-card .card-header { gap: 8px; justify-content: space-between; }
@@ -118,10 +118,11 @@
           <div style="display:flex;align-items:flex-start;gap:12px;">
             <span style="font-size:18px;line-height:1;">⚠️</span>
             <div style="flex:1;min-width:0;">
-              <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:6px;">Обратите внимание <button type="button" class="btn btn-secondary" id="alert-close-all" style="float:right">Закрыть все</button></div>
+              <div class="alert-banner-title">Обратите внимание</div>
               <div id="anomalies-list" style="font-size:12px;color:var(--text-secondary);display:flex;flex-direction:column;gap:4px;"></div>
             </div>
           </div>
+          <button type="button" class="alert-dismiss-all" id="alert-close-all" aria-label="Закрыть все уведомления" title="Закрыть все">×</button>
         </div>
 
         <div style="margin-bottom:4px;">
@@ -324,30 +325,31 @@
         </div>
 
         <form id="yield-limits" hidden>
-          <details class="card" style="padding:12px">
-            <summary style="cursor:pointer">Пороги предупреждений о доходности MOEX</summary>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0">
-              <label>Повышенная от, % <input type="number" required min="0.01" step="0.01" max="10000" value="40" style="width:80px"></label>
-              <label>Высокая от, % <input type="number" required min="0.01" step="0.01" max="10000" value="60" style="width:80px"></label>
-              <label>Экстремальная выше, % <input type="number" required min="0.01" step="0.01" max="10000" value="100" style="width:80px"></label>
-              <button class="btn btn-secondary" type="submit">Применить</button><button type="reset">Вернуть 40 / 60 / 100</button>
+          <details class="card analytics-panel" style="padding:16px">
+            <summary class="card-title">Пороги предупреждений о доходности MOEX</summary>
+            <div class="analytics-fields">
+              <label class="field">Повышенная от, % <input class="input" type="number" required min="0.01" step="0.01" max="10000" value="40"></label>
+              <label class="field">Высокая от, % <input class="input" type="number" required min="0.01" step="0.01" max="10000" value="60"></label>
+              <label class="field">Экстремальная выше, % <input class="input" type="number" required min="0.01" step="0.01" max="10000" value="100"></label>
+              <button class="btn btn-primary" type="submit">Применить</button>
+              <button class="btn btn-secondary" type="reset">Вернуть 40 / 60 / 100</button>
             </div><output role="status"></output>
           </details>
         </form>
-        <details class="card" id="issuer-groups" style="display:none;padding:16px">
-          <summary>Связанные эмитенты и концентрация</summary>
+        <details class="card analytics-panel" id="issuer-groups" style="display:none;padding:16px">
+          <summary class="card-title">Связанные эмитенты и концентрация</summary>
           <p>Введите одинаковое название для связанных эмитентов. Расчёт по стоимости оценённых облигаций. Без ID MOEX выпуск считается отдельно. Группы действуют до обновления аналитики.</p>
-          <label>Порог для группы, % <input type="number" min="1" max="100" value="20" required></label>
-          <div style="display:grid;gap:8px;margin:12px 0;max-height:260px;overflow:auto"></div>
+          <label class="field">Порог для группы, % <input class="input" type="number" min="1" max="100" value="20" required></label>
+          <div class="issuer-editor"></div>
           <output aria-live="polite"></output>
         </details>
-        <details class="card" id="cash-plan" style="display:none;padding:16px;min-width:0">
-          <summary class="card-title" style="cursor:pointer">Прогноз выплат по месяцам</summary>
-          <div style="display:flex;gap:12px;flex-wrap:wrap;margin:16px 0">
-            <label>Период, мес. <select><option>12</option><option>24</option><option>36</option></select></label>
-            <label>Налог на купоны, % <select><option>13</option><option>15</option><option>0</option></select></label>
-            <label>Цель в месяц, ₽ <input type="number" required min="0" max="1000000000" value="0" style="width:110px"></label>
-            <label>Реинвестирование, % годовых <input type="number" min="0" max="100" step="0.01" value="0" required style="width:76px"></label>
+        <details class="card analytics-panel" id="cash-plan" style="display:none;padding:16px;min-width:0">
+          <summary class="card-title">Прогноз выплат по месяцам</summary>
+          <div class="analytics-fields">
+            <label class="field">Период, мес. <select class="input"><option>12</option><option>24</option><option>36</option></select></label>
+            <label class="field">Налог на купоны, % <select class="input"><option>13</option><option>15</option><option>0</option></select></label>
+            <label class="field">Цель в месяц, ₽ <input class="input" type="number" required min="0" max="1000000000" value="0"></label>
+            <label class="field">Реинвестирование, % годовых <input class="input" type="number" min="0" max="100" step="0.01" value="0" required></label>
           </div>
           <button type="button" id="cash-refine" class="btn btn-secondary">Уточнить по графикам MOEX</button>
           <span id="cash-status" role="status"></span>
@@ -1747,10 +1749,10 @@
     <!-- __SHARE_INJECT__ -->
     <script src="/static/translations.js?v=151"></script>
     <script src="/static/cashflow.js?v=154"></script>
-    <script src="/static/issuer-groups.js?v=170"></script>
+    <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
-    <script src="/static/alert-journal.js?v=173"></script>
-    <script src="/static/app.js?v=173"></script>
+    <script src="/static/alert-journal.js?v=175"></script>
+    <script src="/static/app.js?v=175"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">
