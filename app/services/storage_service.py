@@ -135,7 +135,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 20
+    SCHEMA_VERSION = 21
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -190,6 +190,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (18, self._migration_v18),
             (19, self._migration_v19),
             (20, self._migration_v20),
+            (21, self._migration_v21),
         ]
 
         for version, migrate in migrations:
@@ -200,6 +201,15 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v21(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS coupon_checks (
+                portfolio_id INTEGER PRIMARY KEY REFERENCES portfolios(id) ON DELETE CASCADE,
+                account_id TEXT NOT NULL, checked_at TEXT NOT NULL,
+                status TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0
+            )
+        """)
 
     def _migration_v20(self, conn: sqlite3.Connection) -> None:
         # Legacy totals cannot be converted to broker operation IDs.

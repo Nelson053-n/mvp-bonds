@@ -950,7 +950,18 @@
         const score = Math.max(0, Math.min(100, Math.round((1 - combinedHHI) * 100)));
         return { score, components: { issuerHHI, ratingHHI, maturityHHI, currencyHHI, couponHHI } };
       }
+      function showCouponWarning(pid, warning) {
+        const el = document.getElementById('coupon-warning');
+        if (!el || (!isAllMode && pid !== portfolioId)) return;
+        const message = !isAllMode && pid && warning ? '⚠ ' + warning : '';
+        if (el.textContent !== message) el.textContent = message;
+        el.hidden = !message;
+        el.dataset.portfolio = String(pid);
+      }
+
       async function updateCashWidget(pid) {
+        const alert = document.getElementById('coupon-warning');
+        if (alert && (isAllMode || alert.dataset.portfolio !== String(pid))) showCouponWarning(pid, null);
         const badge = document.getElementById('autosync-badge');
         const cashRow = document.getElementById('autosync-cash');
         if (!badge) return;
@@ -973,6 +984,8 @@
           const r = await apiFetch('/tbank/sync/status?portfolio_id=' + pid);
           if (!r.ok) return hide();
           const s = await r.json();
+          if (isAllMode || pid !== portfolioId) return;
+          showCouponWarning(pid, s.enabled && s.coupon_warning);
           if (!s.enabled) return hide();
           const sym = { RUB: '₽', USD: '$', EUR: '€', CNY: '¥', HKD: 'HK$', GBP: '£' };
           const cash = (s.cash || []).filter(c => c.amount > 0);
@@ -4610,6 +4623,7 @@
             tbankAutosyncCb.checked = true;
             let statusText = 'Токен: ' + (s.masked_token || '?') + ' · Счёт: ' + (s.account_id || '?');
             if (s.last_sync_at) statusText += ' · Последняя попытка ' + _relativeTime(s.last_sync_at);
+            if (s.coupon_warning) statusText += ' · ⚠ ' + s.coupon_warning;
             if (s.last_sync_error) statusText += ' · ⚠ ' + s.last_sync_error;
             tbankSyncStatusBox.textContent = statusText;
             tbankSyncStatusBox.style.display = '';
@@ -4783,9 +4797,10 @@
             if (pid !== _currentSyncPortfolioId || pid !== portfolioId) return;
             if (!r.ok) throw new Error(res.detail || 'Ошибка синхронизации');
             let msg = 'Добавлено ' + res.added + ', обновлено ' + res.updated + ', закрыто ' + res.removed;
+            if (res.coupon_warning) msg += ' · ⚠ ' + res.coupon_warning;
             if (res.sync_error) msg += ' · ' + res.sync_error;
             if (res.skipped) msg = 'Синхронизация уже выполняется';
-            setStatus(tbankStatusEl, msg, !!res.sync_error);
+            setStatus(tbankStatusEl, msg, !!(res.sync_error || res.coupon_warning));
             await loadTbankSyncStatus(pid);
             // Refresh table
             syncTableFromServer().catch(() => {});

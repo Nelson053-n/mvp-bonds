@@ -83,6 +83,10 @@ class TBankError(Exception):
         super().__init__(message)
 
 
+class DuplicateCoupon(TBankError):
+    pass
+
+
 def _money_value(mv: dict | None) -> float:
     if not mv:
         return 0.0
@@ -337,6 +341,9 @@ class TBankService:
             if not isinstance(page.get("items"), list) or (cursors and not page["items"]):
                 raise TBankError("Нет списка операций Т-Банка")
             for op in page["items"]:
+                if (op.get("type") == "OPERATION_TYPE_COUPON" and op.get("id") in ids
+                        and op.get("brokerAccountId") == account_id):
+                    raise DuplicateCoupon("Повтор операции выплаты купона")
                 if (op.get("brokerAccountId") != account_id or op.get("state") != payload["state"]
                         or not op.get("id") or op["id"] in ids or not op.get("type")
                         or (not op.get("figi") and op["type"].startswith((
@@ -473,10 +480,12 @@ class TBankService:
         journal = defaultdict(list)
         journal_figis = defaultdict(set)
         totals = {}
+        check = None
+        since = snapshot - timedelta(days=5 * 365)
         until = datetime.now(timezone.utc)
         try:
             operations = await self.get_operations(
-                account_id, (snapshot - timedelta(days=5 * 365)).isoformat(), until.isoformat(),
+                account_id, since.isoformat(), until.isoformat(),
             )
             for op in operations:
                 journal[op.get("figi")].append(op)
@@ -484,6 +493,8 @@ class TBankService:
                     journal_figis[op["ticker"].upper()].add(op.get("figi"))
             totals = self._operations_to_coupons_and_buys(operations)
         except Exception as exc:
+            if isinstance(exc, DuplicateCoupon):
+                check = "duplicate"
             logger.warning("T-Bank journal unavailable for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
             errors.append("история операций")
 
@@ -510,12 +521,14 @@ class TBankService:
                      op["coupon_currency"], op["coupon_minor"])
                     for op in operations if op["operation_type"] == "OPERATION_TYPE_COUPON"
                 ]
+                check = (events, since.isoformat(), until.isoformat())
                 receipts = storage.merge_coupon_events(portfolio_id, account_id, events)
                 # Compare RUB to RUB when upgrading an old mixed-currency projection.
                 for figi, rub in storage.currency_overrides(portfolio_id).items():
                     if figi in previous:
                         previous[figi]["coupons_total"] = rub
             except Exception as exc:
+                check = "conflict" if isinstance(exc, ValueError) else "unavailable"
                 logger.warning("Coupon journal rejected: %s", type(exc).__name__)
                 errors.append("журнал купонов")
                 totals = {}
@@ -620,6 +633,7 @@ class TBankService:
             "added": added,
             "updated": updated,
             "removed": removed,
+            "_coupon_check": check,
             "removed_candidates": removed_candidates,
             "errors": errors,
             "cash": cash,

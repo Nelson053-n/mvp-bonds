@@ -46,3 +46,19 @@ test('closed-only portfolio retains kopecks and full mode',()=>{
   assert.equal(r.totalAssets,0);
   assert.equal(r.annualIncome,0);
 });
+
+test('coupon warning follows the selected portfolio and clears on recovery', () => {
+  const el = {dataset:{}};
+  const ctx = {portfolioId:1,isAllMode:false,document:{getElementById:()=>el}};
+  vm.runInNewContext(fn('showCouponWarning'),ctx);
+  ctx.showCouponWarning(1,'duplicate');
+  assert.equal(el.hidden,false);
+  assert.match(el.textContent,/duplicate/);
+  ctx.showCouponWarning(2,'stale');
+  assert.match(el.textContent,/duplicate/);
+  ctx.showCouponWarning(1,null);
+  assert.equal(el.hidden,true);
+  ctx.isAllMode=true;
+  ctx.showCouponWarning(1,'stale');
+  assert.equal(el.hidden,true);
+});

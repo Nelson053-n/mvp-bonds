@@ -93,3 +93,83 @@ class CouponJournalMixin:
                 (portfolio_id,),
             ).fetchone()
         return minor / 100
+
+    @staticmethod
+    def _compare_coupons(conn, scope, check):
+        """Compare the complete broker window and the lifetime RUB projection separately."""
+        if not isinstance(check, tuple):
+            return check or "unavailable"
+        events, since, until = check
+        actual = [tuple(row) for row in conn.execute(
+            "SELECT operation_id,figi,paid_at,currency,amount_minor FROM tbank_coupon_events "
+            "WHERE portfolio_id=? AND account_id=? AND paid_at>=? AND paid_at<=?",
+            (*scope, since, until),
+        )]
+        if len({row[0] for row in events}) != len(events):
+            return "duplicate"
+        if set(events) != set(actual):
+            return "mismatch"
+        if len({row[1:] for row in actual}) != len(actual):
+            # Distinct IDs can be legitimate split payments. Never delete them.
+            return "possible_duplicate"
+        projected = conn.execute("""
+            SELECT p.figi, c.coupons_total,
+                   SUM(CASE WHEN e.currency='rub' THEN e.amount_minor ELSE 0 END),
+                   MAX(CASE WHEN e.currency!='rub' THEN 1 ELSE 0 END)
+            FROM portfolio_items p
+            LEFT JOIN tbank_coupon_events e ON e.portfolio_id=p.portfolio_id
+                AND e.account_id=? AND e.figi=p.figi
+            LEFT JOIN tbank_coupons c ON c.portfolio_id=p.portfolio_id AND c.figi=p.figi
+            WHERE p.portfolio_id=? AND p.source='tbank' AND p.deleted_at IS NULL
+            GROUP BY p.id
+        """, (scope[1], scope[0]))
+        seen = set()
+        for figi, total, minor, fx in projected:
+            if figi and figi in seen and minor:
+                return "possible_duplicate"
+            seen.add(figi)
+            # For mixed currencies the UI uses the RUB-only journal override.
+            if not fx and round((total or 0) * 100) != minor:
+                return "projection"
+        return "ok"
+
+    def reconcile_coupons(self, pid, account, check, now):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            scope = (pid, account)
+            if not conn.execute(
+                "SELECT 1 FROM portfolio_sync WHERE portfolio_id=? AND tbank_account_id=? AND sync_enabled=1",
+                scope,
+            ).fetchone():
+                return "unavailable", False
+            status = self._compare_coupons(conn, scope, check)
+            if status == "unavailable":
+                # An incomplete page cannot clear or re-arm an existing incident.
+                prior = conn.execute(
+                    "SELECT status FROM coupon_checks WHERE portfolio_id=? AND account_id=?", scope
+                ).fetchone()
+                if prior and prior[0] not in ("ok", "unavailable"):
+                    return status, False
+            conn.execute("""
+                INSERT INTO coupon_checks(portfolio_id,account_id,checked_at,status) VALUES(?,?,?,?)
+                ON CONFLICT(portfolio_id) DO UPDATE SET
+                    notified=CASE WHEN account_id=excluded.account_id AND status=excluded.status
+                                  THEN notified ELSE 0 END,
+                    account_id=excluded.account_id,checked_at=excluded.checked_at,status=excluded.status
+            """, (*scope, now, status))
+            sent = conn.execute("SELECT notified FROM coupon_checks WHERE portfolio_id=?", (pid,)).fetchone()[0]
+            return status, status not in ("ok", "unavailable") and not sent
+
+    def coupon_check_status(self, pid):
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT c.status,c.checked_at FROM coupon_checks c JOIN portfolio_sync s
+                ON s.portfolio_id=c.portfolio_id AND s.tbank_account_id=c.account_id
+                WHERE c.portfolio_id=?
+            """, (pid,)).fetchone()
+            return {"status": row[0], "checked_at": row[1]} if row else None
+
+    def mark_coupon_check_sent(self, pid, account, now):
+        with self._connect() as conn:
+            conn.execute("UPDATE coupon_checks SET notified=1 WHERE portfolio_id=? AND account_id=? AND checked_at=?",
+                         (pid, account, now))

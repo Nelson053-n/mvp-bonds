@@ -239,3 +239,64 @@ async def test_two_pages_repeat_and_same_value_distinct_operations(broker):
     b.page2["items"] = [first]
     assert not (await b.sync())["ok"]
     assert b.db.closed_coupon_total(b.pid) == 300
+
+
+async def test_coupon_alert_retry_once_and_rearm(broker, monkeypatch):
+    from app.services import tbank_sync_service as sync
+
+    b = broker
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(sync.notification_service, "send_telegram", send)
+    b.db.update_user_tg_chat_id(1, "12345")
+    b.db.set_setting("tg_bot_token", "synthetic")
+    coupon = op("A", "COUPON", -3, 45)
+    b.journal["items"] = [coupon]
+    assert (await b.sync())["coupon_status"] == "ok"
+    b.journal["items"] = []
+    for _ in range(3):
+        result = await b.sync()
+        assert result["coupon_status"] == "mismatch"
+        assert "_coupon_check" not in result
+        assert b.db.closed_coupon_total(b.pid) == 45
+    assert send.await_count == 2
+    assert send.await_args.args[1] == "12345"
+    status = (await b.request("status")).json()
+    assert status["coupon_check"]["status"] == "mismatch"
+    assert status["coupon_warning"] == sync.COUPON_WARNINGS["mismatch"]
+    b.journal["items"] = [coupon]
+    assert (await b.sync())["coupon_status"] == "ok"
+    assert not (await b.request("status")).json()["coupon_warning"]
+    b.journal["items"] = []
+    await b.sync()
+    assert send.await_count == 3
+
+
+async def test_coupon_duplicate_conflict_scope_and_window(broker):
+    b = broker
+    old = ("old", "F-Z", "2001-01-01T00:00:00+00:00", "rub", 123)
+    b.db.merge_coupon_events(b.pid, "account", [old])
+    one = op("A", "COUPON", -1, 20)
+    b.journal["items"] = [one]
+    assert (await b.sync())["coupon_status"] == "ok"
+    b.journal["items"] = [one, one]
+    assert (await b.sync())["coupon_status"] == "duplicate"
+    b.journal["items"] = [dict(one, payment={"currency": "cny", "units": "20"})]
+    assert (await b.sync())["coupon_status"] == "conflict"
+    assert b.db.closed_coupon_total(b.pid) == 21.23
+    b.journal["items"] = [one, dict(one, id="other")]
+    assert (await b.sync())["coupon_status"] == "possible_duplicate"
+    b.journal = None
+    assert (await b.sync())["coupon_status"] == "unavailable"
+    assert b.db.coupon_check_status(b.pid)["status"] == "possible_duplicate"
+    b.db.upsert_sync_config(b.pid, "fake", "test", "other", True)
+    assert b.db.coupon_check_status(b.pid) is None
+
+
+async def test_coupon_projection_mismatch_and_repair(broker, monkeypatch):
+    b = broker
+    b.snapshot["positions"].append(position("A"))
+    b.journal["items"] = [op("A", "COUPON", -1, 20)]
+    with monkeypatch.context() as patch:
+        patch.setattr(b.db, "upsert_tbank_coupons", lambda *a: None)
+        assert (await b.sync())["coupon_status"] == "projection"
+    assert (await b.sync())["coupon_status"] == "ok"
