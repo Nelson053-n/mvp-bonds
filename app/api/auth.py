@@ -14,7 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
 
-from app.api.deps import SESSION_COOKIE, get_current_user
+from app.api.deps import SESSION_COOKIE, get_current_user, _cookie_request_is_same_origin
 from app.config import settings
 from app.exceptions import AuthError
 from app.services.auth_service import auth_service
@@ -39,7 +39,7 @@ class RegisterInput(BaseModel):
 
 
 class LoginInput(BaseModel):
-    username: str = Field(...)
+    username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(...)
 
 
@@ -129,8 +129,10 @@ async def exchange_session(
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(response: Response) -> None:
+async def logout(response: Response, request: Request) -> None:
     """Удалить cookie сессии (токен в localStorage больше не хранится)."""
+    if not _cookie_request_is_same_origin(request):
+        raise HTTPException(403, "Недопустимый источник")
     response.delete_cookie(SESSION_COOKIE, path="/")
 
 
@@ -196,8 +198,10 @@ async def accept_test_mode(request: Request):
     with storage_service._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM rate_limits WHERE key LIKE 'test-entry:%' AND window_start < ?", (int(time.time()),))
-        used = conn.execute("INSERT OR IGNORE INTO rate_limits (key,window_start,count) VALUES (?,?,1)",
-                            ("test-entry:" + payload["jti"], payload["exp"])).rowcount
+        used = conn.execute(
+            "INSERT OR IGNORE INTO rate_limits (key,window_start,count,expires_at) VALUES (?,?,1,?)",
+            ("test-entry:" + payload["jti"], payload["exp"], payload["exp"]),
+        ).rowcount
         if not used:
             raise HTTPException(403, "Этот переход уже использован.")
         conn.commit()
@@ -218,7 +222,18 @@ class ChangePasswordInput(BaseModel):
     new_password: str = Field(..., min_length=6)
 
 
-class ChangeEmailInput(BaseModel):
+class RecoveryChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=1024)
+
+
+async def _verify_owner(uid: int, payload: RecoveryChange) -> None:
+    if not storage_service.check_rate_limit(f"recovery_change:{uid}", 900, 15):
+        raise HTTPException(429, "Повторите через 15 минут")
+    if not payload.current_password or not await run_in_threadpool(auth_service.verify_password, uid, payload.current_password):
+        raise HTTPException(403, "Неверный текущий пароль")
+
+
+class ChangeEmailInput(RecoveryChange):
     # Пусто — отвязка; иначе минимальная проверка формата: адрес уходит в
     # SMTP-заголовок To и получает письмо от bondai (аудит M4).
     email: str = Field(..., max_length=254, pattern=r"^$|^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
@@ -290,6 +305,7 @@ async def change_email(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Слишком много попыток. Попробуйте позже",
         )
+    await _verify_owner(current_user["sub"], payload)
     result = await auth_service.change_email(current_user["sub"], payload.email)
     if not result["ok"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Пользователь не найден")
@@ -312,7 +328,8 @@ async def get_my_portfolios_stats(
     }
 
 
-class UpdateTelegramInput(BaseModel):
+class UpdateTelegramInput(RecoveryChange):
+    current_password: str = Field(default="", max_length=1024)
     tg_chat_id: str = Field(..., max_length=64)
 
     @field_validator("tg_chat_id")
@@ -350,6 +367,7 @@ async def update_telegram(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Подключайте Telegram кнопкой «Подключить Telegram» в настройках.",
         )
+    await _verify_owner(current_user["sub"], payload)
     storage_service.update_user_tg_chat_id(current_user["sub"], None)
 
 
@@ -357,13 +375,14 @@ _TG_LINK_TTL = 900
 
 
 @router.post("/me/telegram/link")
-async def create_telegram_link(current_user: dict = Depends(get_current_user)) -> dict:
+async def create_telegram_link(payload: RecoveryChange, current_user: dict = Depends(get_current_user)) -> dict:
     """Ссылка на бота с одноразовым кодом: бот привяжет чат, где нажали Start."""
     if not storage_service.check_rate_limit(f"tg_link:{current_user['sub']}", 900, 10):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Слишком много попыток. Попробуйте позже",
         )
+    await _verify_owner(current_user["sub"], payload)
     nonce = secrets.token_urlsafe(16)
     storage_service.create_tg_link_nonce(
         current_user["sub"], nonce, int(time.time()) + _TG_LINK_TTL)
@@ -381,7 +400,7 @@ async def telegram_link_status(current_user: dict = Depends(get_current_user)) -
 
 
 class ForgotPasswordInput(BaseModel):
-    username: str = Field(..., min_length=1)
+    username: str = Field(..., min_length=1, max_length=64)
     lang: str = "ru"
 
 
@@ -430,7 +449,6 @@ async def reset_password(payload: ResetPasswordInput, request: Request) -> None:
     # Неудача: занять слот IP-окна и списать попытку у живых кодов этого
     # пользователя — всегда, даже если IP только что упёрся в лимит.
     auth_service.is_reset_confirm_rate_limited(client_ip)
-    auth_service.register_failed_reset_attempt(payload.username.strip())
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail="Неверный или просроченный код",

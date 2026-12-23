@@ -247,6 +247,58 @@ class TestSnapshotGuard:
         assert any(s["date"] == today for s in snaps)
 
 
+class TestRateLimits:
+    """Rate-limit windows expire independently of callers using other durations."""
+
+    def test_short_window_preserves_active_long_windows(
+        self, storage_service: StorageService, monkeypatch
+    ) -> None:
+        import time
+
+        now = [7_200]
+        monkeypatch.setattr(time, "time", lambda: now[0])
+        keys = {
+            seconds: f"cross-window-test:{seconds}"
+            for seconds in (60, 300, 900, 3600)
+        }
+
+        with storage_service._connect() as conn:
+            conn.execute("DELETE FROM rate_limits WHERE key LIKE 'cross-window-test:%'")
+            conn.commit()
+
+        for seconds, key in keys.items():
+            assert storage_service.check_rate_limit(key, seconds, 1)
+            assert storage_service.is_rate_limited(key, seconds, 1)
+
+        now[0] += 121
+        assert storage_service.check_rate_limit("cross-window-test:trigger", 60, 1)
+
+        assert not storage_service.is_rate_limited(keys[60], 60, 1)
+        for seconds in (300, 900, 3600):
+            assert storage_service.is_rate_limited(keys[seconds], seconds, 1)
+
+    def test_new_short_window_keeps_normal_limit_behavior(
+        self, storage_service: StorageService, monkeypatch
+    ) -> None:
+        import time
+
+        monkeypatch.setattr(time, "time", lambda: 7_321)
+        key = "cross-window-test:ordinary"
+        with storage_service._connect() as conn:
+            conn.execute("DELETE FROM rate_limits WHERE key = ?", (key,))
+            conn.commit()
+
+        assert storage_service.check_rate_limit(key, 60, 1)
+        assert not storage_service.check_rate_limit(key, 60, 1)
+
+        with storage_service._connect() as conn:
+            row = conn.execute(
+                "SELECT window_start, expires_at, count FROM rate_limits WHERE key = ?",
+                (key,),
+            ).fetchone()
+        assert row == (7_320, 7_380, 1)
+
+
 class TestSchemaMigrations:
     """Tests for the numbered schema-migration mechanism."""
 

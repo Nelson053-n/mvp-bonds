@@ -137,9 +137,9 @@ async def import_tbank_portfolio(
         raise HTTPException(status_code=400, detail="В счёте нет подходящих бумаг для импорта")
 
     if len(items) > app_settings.max_items_per_portfolio:
-        items = items[: app_settings.max_items_per_portfolio]
+        raise HTTPException(400, "На счёте больше бумаг, чем допускает лимит портфеля")
 
-    portfolio_id = storage_service.create_portfolio(user_id, portfolio_name)
+    portfolio_id = storage_service.create_portfolio(user_id, portfolio_name, enforce_limit=True)
 
     added = 0
     errors: list[str] = []

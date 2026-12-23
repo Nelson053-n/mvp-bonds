@@ -74,7 +74,7 @@ async def test_me_has_email_flag(client):
     me = (await client.get("/auth/me", headers=h)).json()
     assert me["has_email"] is False
     assert "email" not in me
-    assert (await client.post("/auth/change-email", json={"email": "flag@example.com"}, headers=h)).status_code == 200
+    assert (await client.post("/auth/change-email", json={"current_password": "secret123", "email": "flag@example.com"}, headers=h)).status_code == 200
     me = (await client.get("/auth/me", headers=h)).json()
     assert me["has_email"] is True
     assert "flag@example.com" not in str(me)

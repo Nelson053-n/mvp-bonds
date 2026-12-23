@@ -25,7 +25,7 @@ def op(t, k, h, amount=0):
 async def test_report(broker, client, auth_headers, monkeypatch, rebuy):
     b = broker
     monkeypatch.setattr(portfolios, "user_is_pro", lambda _: True)
-    monkeypatch.setattr(tbank, "portfolio_limit_refusal", lambda _: None)
+    b.db.set_user_pro(1, True)
     monkeypatch.setattr(portfolios.cbr_service, "get_key_rate", AsyncMock(return_value=10))
     monkeypatch.setattr(llm_service, "generate_comment", AsyncMock(return_value="test"))
 

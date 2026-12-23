@@ -1,4 +1,5 @@
 """Watchlist API."""
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
@@ -6,6 +7,7 @@ from app.api.deps import get_current_user
 from app.services.storage_service import storage_service
 from app.services.moex_service import moex_service
 
+_read_slots = asyncio.Semaphore(3)
 router = APIRouter(prefix="/watchlist", tags=["watchlist"])
 
 
@@ -18,7 +20,16 @@ class AddWatchlistInput(BaseModel):
 @router.get("")
 async def get_watchlist(current_user: dict = Depends(get_current_user)) -> dict:
     """Get user's watchlist."""
-    items = storage_service.get_watchlist(current_user["sub"])
+    if not storage_service.check_rate_limit(f"watch-read:{current_user['sub']}", 60, 6):
+        raise HTTPException(429, "Повторите через минуту")
+    if _read_slots.locked():
+        raise HTTPException(429, "Обновление списка занято")
+    async with _read_slots:
+        return await _enrich_watchlist(current_user["sub"])
+
+
+async def _enrich_watchlist(uid: int) -> dict:
+    items = storage_service.get_watchlist(uid)
     # Enrich with current prices from MOEX
     enriched = []
     for item in items:
@@ -48,6 +59,8 @@ async def add_to_watchlist(
     current_user: dict = Depends(get_current_user),
 ) -> dict:
     """Add ticker to watchlist."""
+    if not storage_service.check_rate_limit(f"watch-write:{current_user['sub']}", 60, 30):
+        raise HTTPException(429, "Повторите через минуту")
     ticker = payload.ticker.strip().upper()
     watchlist_id = storage_service.add_to_watchlist(
         current_user["sub"], ticker, payload.instrument_type, payload.note

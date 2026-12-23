@@ -8314,13 +8314,25 @@
         } catch(e) { status.textContent = t('settings.account.pwConnError'); status.className = 'status error'; }
       });
 
+      function recoveryBody(fields) {
+        const input = document.getElementById('recovery-password');
+        if (!input.value) {
+          input.focus();
+          alert('Введите текущий пароль в разделе восстановления пароля.');
+          throw new Error('Password required');
+        }
+        const body = JSON.stringify({...fields, current_password: input.value});
+        input.value = '';
+        return body;
+      }
+
       // Change email
       document.getElementById('acc-email-btn').addEventListener('click', async () => {
         const email = document.getElementById('acc-email').value.trim();
         const status = document.getElementById('acc-email-status');
         if (!email) { status.textContent = t('settings.account.emailRequired'); status.className = 'status error'; return; }
         try {
-          const r = await apiFetch('/auth/change-email', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ email }) });
+          const r = await apiFetch('/auth/change-email', { method: 'POST', headers: {'Content-Type':'application/json'}, body: recoveryBody({ email }) });
           if (r.ok) {
             const d = await r.json();
             const eb = document.getElementById('email-banner');
@@ -8332,7 +8344,8 @@
             }
             status.className = 'status ok';
           } else {
-            status.textContent = t('settings.account.emailError');
+            const error = await r.json().catch(() => ({}));
+            status.textContent = typeof error.detail === 'string' ? error.detail : t('settings.account.emailError');
             status.className = 'status error';
           }
         } catch(e) { status.textContent = t('settings.account.emailConnError'); status.className = 'status error'; }
@@ -8366,7 +8379,7 @@
         const st = document.getElementById('acc-tg-status');
         const win = window.open('', '_blank');
         try {
-          const r = await apiFetch('/auth/me/telegram/link', { method: 'POST' });
+          const r = await apiFetch('/auth/me/telegram/link', { method: 'POST', headers:{'Content-Type':'application/json'}, body: recoveryBody({}) });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || !d.url) {
             if (win) win.close();
@@ -8417,7 +8430,7 @@
       document.getElementById('acc-tg-unlink')?.addEventListener('click', async () => {
         const st = document.getElementById('acc-tg-status');
         try {
-          const r = await apiFetch('/auth/me/telegram', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ tg_chat_id: '' }) });
+          const r = await apiFetch('/auth/me/telegram', { method: 'POST', headers: {'Content-Type':'application/json'}, body: recoveryBody({ tg_chat_id: '' }) });
           if (r.status === 204) { renderTgState(null); st.textContent = ''; st.className = 'status'; }
           else { st.textContent = t('settings.account.tgError'); st.className = 'status error'; }
         } catch (e) { st.textContent = t('settings.account.tgConnError'); st.className = 'status error'; }

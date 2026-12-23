@@ -10,6 +10,7 @@ import time
 import uuid
 
 import bcrypt
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -135,7 +136,7 @@ async def create_portfolio(
     refusal = portfolio_limit_refusal(current_user)
     if refusal:
         raise HTTPException(status_code=400, detail=refusal)
-    portfolio_id = storage_service.create_portfolio(user_id, payload.name)
+    portfolio_id = storage_service.create_portfolio(user_id, payload.name, enforce_limit=True)
     portfolio = storage_service.get_portfolio(portfolio_id)
 
     return {
@@ -198,7 +199,8 @@ async def import_all_portfolios(
     except UnicodeDecodeError:
         text = content.decode("cp1251")
 
-    reader = csv.DictReader(io.StringIO(text))
+    from app.services.csv_import import bounded_rows
+    reader = bounded_rows(text, current_user["sub"])
     required = {"portfolio_name", "ticker", "instrument_type", "quantity", "purchase_price"}
 
     added = 0
@@ -231,7 +233,7 @@ async def import_all_portfolios(
         try:
             quantity = float(row["quantity"])
             purchase_price = float(row["purchase_price"])
-        except ValueError:
+        except (ValueError, TypeError):
             errors.append(f"Строка {i}: неверные числовые значения")
             continue
 
@@ -251,7 +253,7 @@ async def import_all_portfolios(
             if refusal:
                 errors.append(f"Строка {i}: {refusal}")
                 continue
-            pid = storage_service.create_portfolio(user_id, portfolio_name)
+            pid = storage_service.create_portfolio(user_id, portfolio_name, enforce_limit=True)
             portfolio_cache[portfolio_name] = pid
 
         pid = portfolio_cache[portfolio_name]
@@ -279,7 +281,7 @@ async def import_all_portfolios(
         for pid in portfolio_cache.values():
             cache_service.invalidate(pid)
 
-    return {"added": added, "errors": len(errors), "error_details": errors}
+    return {"added": added, "errors": len(errors), "error_details": [e[:200] for e in errors[:30]]}
 
 
 # ── Aggregated endpoints across all user's portfolios ───────────────────────
@@ -680,7 +682,7 @@ async def alert_history(scope: str, user: dict = Depends(get_current_user)):
     uid = await _alert_owner(scope, user)
     with storage_service._connect() as conn:
         history = [dict(key=k, text=t, closed=d) for k, t, d in conn.execute(
-            'SELECT event_key,message,closed FROM alert_archive WHERE user_id=? AND scope=? ORDER BY id DESC',
+            'SELECT event_key,message,closed FROM alert_archive WHERE user_id=? AND scope=? ORDER BY id DESC LIMIT 1000',
             (uid, scope))]
     return JSONResponse(history, headers={'Cache-Control': 'private, no-store'})
 
@@ -690,12 +692,18 @@ async def close_alerts(scope: str, alerts: list[ClosedAlert], user: dict = Depen
     uid = await _alert_owner(scope, user)
     if not 1 <= len(alerts) <= 1000 or sum(len(a.key) + len(a.text) for a in alerts) > 500000:
         raise HTTPException(400, 'Недопустимый размер списка')
-    if not storage_service.check_rate_limit(f'alert-close:{uid}', 60, 60):
+    if not storage_service.check_rate_limit(f'alert-close:{uid}', 60, 12):
         raise HTTPException(429, 'Повторите через минуту')
     with storage_service._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.executemany('INSERT INTO alert_archive(user_id,scope,event_key,message) VALUES (?,?,?,?) '
                          'ON CONFLICT(user_id,scope,event_key) DO NOTHING',
                          [(uid, scope, a.key, a.text) for a in alerts])
+        count, size = conn.execute(
+            "SELECT count(*), sum(length(CAST(message AS BLOB))+length(CAST(event_key AS BLOB))) "
+            "FROM alert_archive WHERE user_id=?", (uid,)).fetchone()
+        if count > 1000 or size > 2_000_000:
+            raise HTTPException(409, "Архив уведомлений заполнен")
         conn.commit()
     logger.info('AUDIT alert_close user_id=%d scope=%s count=%d', uid, scope, len(alerts))
     return await alert_history(scope, user)
@@ -939,9 +947,11 @@ async def create_share_link(
     # Hash password if provided
     share_password_hash = None
     if payload.password:
-        share_password_hash = bcrypt.hashpw(
-            payload.password.encode(), bcrypt.gensalt()
-        ).decode()
+        if not storage_service.check_rate_limit(f"share-create:{current_user['sub']}", 60, 5):
+            raise HTTPException(429, "Повторите через минуту")
+        share_password_hash = (await run_in_threadpool(
+            bcrypt.hashpw, payload.password.encode(), bcrypt.gensalt()
+        )).decode()
 
     expires_at = int(time.time()) + payload.expires_in_days * 86400 if payload.expires_in_days else None
 

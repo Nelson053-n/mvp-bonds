@@ -207,7 +207,7 @@ def get_shared_portfolio(
     if not portfolio:
         raise HTTPException(status_code=404, detail="Портфель не найден")
 
-    if portfolio.get("share_expires_at") and portfolio["share_expires_at"] < int(time.time()):
+    if portfolio.get("share_expires_at") and portfolio["share_expires_at"] <= int(time.time()):
         raise HTTPException(status_code=404, detail="Ссылка устарела")
 
     if portfolio["share_password_hash"]:
