@@ -24,6 +24,8 @@ jobs:
           -r ops/locks/build-pip.txt
       - run: python -m pip install -r requirements-test.txt
       - run: python -m pip check
+      - name: Check full-profit coupon display
+        run: node --test tests/coupon_summary.test.cjs
       - name: Check release files against Git
         run: python ops/verify_release.py --revision HEAD --root .
       - run: python -m pytest --no-cov -W ignore

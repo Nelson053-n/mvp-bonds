@@ -180,6 +180,14 @@ class CacheService:
                     update_data["offer_date"] = new_row.offer_date
                     update_data["aci"] = new_row.aci
                     update_data["market_yield"] = new_row.market_yield
+                    if new_row.realized_coupons is not None:
+                        # A cached quote must not freeze newly synced payments.
+                        update_data["realized_coupons"] = new_row.realized_coupons
+                        update_data["aci"] = old_row.aci
+                        update_data["full_profit"] = round(
+                            update_data["profit"] + (old_row.aci or 0) * new_row.quantity
+                            + new_row.realized_coupons, 2
+                        )
                 # Preserve stock-specific fields
                 if new_row.type == "stock":
                     update_data["dividend_yield"] = new_row.dividend_yield

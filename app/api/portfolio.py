@@ -277,7 +277,7 @@ async def get_table(
     except Exception:
         logger.exception("Error in get_table for portfolio_id=%s user_id=%s", portfolio_id, current_user["sub"])
         raise
-    return PortfolioTableResponse(items=rows)
+    return PortfolioTableResponse(items=rows, closed_coupons=storage_service.closed_coupon_total(portfolio_id))
 
 
 @router.get("/portfolios/{portfolio_id}/export")

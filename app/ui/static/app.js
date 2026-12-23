@@ -74,6 +74,7 @@
 
       // ── STATE ────────────────────────────────────────────────────
       let tableRows = [];
+      let closedCoupons = 0;
       let sortState = { key: null, direction: 'asc' };
       let portfolioId = null;
       let portfolios = [];
@@ -355,7 +356,7 @@
           if (!raw) return false;
           const p = JSON.parse(raw);
           if (!Array.isArray(p) || p.length === 0) return false;
-          tableRows = p; return true;
+          closedCoupons = 0; tableRows = p; return true;
         } catch { return false; }
       }
       function getLastSyncTimestamp() {
@@ -419,7 +420,7 @@
       }
       // True if the portfolio has full-profit data (T-Bank synced: НКД + coupons).
       function portfolioSupportsFull() {
-        try { return !!window._manualAccountState?.enabled || !!window._allHasManualAccounting || (tableRows || []).some(r => r.full_profit !== null && r.full_profit !== undefined); }
+        try { return closedCoupons > 0 || !!window._manualAccountState?.enabled || !!window._allHasManualAccounting || (tableRows || []).some(r => r.full_profit !== null && r.full_profit !== undefined); }
         catch(e) { return false; }
       }
       function _tProfit(key, fallback) {
@@ -635,9 +636,10 @@
         const totalAssets  = rows.reduce((s, r) => s + Number(r.current_value || 0), 0);
         const totalProfit  = rows.reduce((s, r) => s + Number(r.profit || 0), 0);
         const totalInvested = rows.reduce((s, r) => s + Number(r.purchase_price || 0) * Number(r.quantity || 0), 0);
-        const totalFullProfit = rows.reduce((s, r) => s + Number((r.full_profit ?? r.profit) || 0), 0);
-        const totalRealizedCoupons = rows.reduce((s, r) => s + Number(r.realized_coupons || 0), 0);
-        const hasFullData = rows.some(r => r.full_profit !== null && r.full_profit !== undefined);
+        // Closed receipts have no position row. Add them only to the full result.
+        const totalFullProfit = closedCoupons + rows.reduce((s, r) => s + Number((r.full_profit ?? r.profit) || 0), 0);
+        const totalRealizedCoupons = closedCoupons + rows.reduce((s, r) => s + Number(r.realized_coupons || 0), 0);
+        const hasFullData = closedCoupons > 0 || rows.some(r => r.full_profit !== null && r.full_profit !== undefined);
         // Day P&L: sum across rows that have day_profit. Day base = sum of prev_close_value
         // ONLY for those same rows (so the percentage uses a comparable denominator).
         let dayProfit = 0, dayBase = 0, dayCount = 0;
@@ -697,7 +699,7 @@
 
         const cashRub = Number(window.cashTotalRub || 0);
         const manualState = !isAllMode ? window._manualAccountState : null;
-        const isEmpty = tableRows.length === 0 && cashRub === 0 && !manualState?.enabled;
+        const isEmpty = tableRows.length === 0 && !closedCoupons && cashRub === 0 && !manualState?.enabled;
 
         const n = tableRows.length;
         const posSuffix = n === 1 ? t('stat.sub.pos1') : n < 5 ? t('stat.sub.pos2') : t('stat.sub.pos5');
@@ -741,7 +743,7 @@
             : Number((window._analyticsExtra && window._analyticsExtra.realized_coupons) || 0);
           const aciTotal = tableRows.reduce((s, r) => s + (Number(r.aci || 0) * Number(r.quantity || 0)), 0);
           const parts = [];
-          if (realizedCoupons > 0) parts.push('купоны: ' + Math.round(realizedCoupons).toLocaleString('ru') + ' ₽');
+          if (realizedCoupons > 0) parts.push('купоны: ' + realizedCoupons.toLocaleString('ru', { maximumFractionDigits: 2 }) + ' ₽');
           if (aciTotal > 0) parts.push('НКД: ' + Math.round(aciTotal).toLocaleString('ru') + ' ₽');
           const breakdown = parts.length
             ? '<br><span style="font-size:10px;color:var(--text-muted);">' + parts.join(' · ') + '</span>'
@@ -3717,7 +3719,7 @@
         tableBody.innerHTML = '';
 
         // Show portfolio wizard if empty
-        if (rows.length === 0 && !isReadOnly && !window._manualAccountState?.enabled && !window._allHasManualAccounting) {
+        if (rows.length === 0 && !closedCoupons && !isReadOnly && !window._manualAccountState?.enabled && !window._allHasManualAccounting) {
           setEmptyState(true);
           const tr = document.createElement('tr');
           const td = document.createElement('td');
@@ -4009,7 +4011,7 @@
         // Cash + autosync badge — independent of rows count
         updateCashWidget(portfolioId);
 
-        if (rows.length === 0) { setEmptyState(true); drawMonthlyChart(tableRows); return; }
+        if (rows.length === 0 && !closedCoupons) { setEmptyState(true); drawMonthlyChart(tableRows); return; }
 
         // ── Summary row ──
         const summary = calculateSummary(rows);
@@ -4030,12 +4032,14 @@
         // so in "full" mode the total must come from the journal, not from the rows.
         const journalTotals = (!isAllMode && window._profitMode === 'full' && window._manualAccountState?.enabled)
           ? window._manualAccountState.totals : null;
-        const sumProfit = journalTotals && journalTotals.result != null ? journalTotals.result
+        const sumProfit = isAllMode && window._profitMode === 'full' && window._allHasManualAccounting
+                        ? window._allAccountingResult
+                        : journalTotals ? journalTotals.result
                         : window._profitMode === 'full' ? summary.totalFullProfit
                         : window._profitMode === 'day'  ? summary.dayProfit
                         : summary.totalProfit;
         const p2 = document.createElement('td');
-        p2.textContent = (sumProfit >= 0 ? '+' : '') + fmt(roundTo2(sumProfit)) + ' ₽';
+        p2.textContent = sumProfit == null ? '—' : (sumProfit >= 0 ? '+' : '') + fmt(roundTo2(sumProfit)) + ' ₽';
         p2.className   = sumProfit > 0 ? 'sum-positive' : sumProfit < 0 ? 'sum-negative' : '';
         sumRow.appendChild(p2);
         // cols 9-10: Доля + Купон (empty)
@@ -4221,6 +4225,7 @@
       }
 
       async function syncTableFromServer() {
+        const scope = isAllMode ? "all" : portfolioId;
         showSkeletonRows();
         if (_soldBanner) _soldBanner.style.display = 'none';
         let url;
@@ -4258,6 +4263,8 @@
         }
         if (!resp.ok) throw new Error('Не удалось загрузить таблицу портфеля.');
         const payload = await resp.json();
+        if (scope !== (isAllMode ? "all" : portfolioId)) return;
+        closedCoupons = Number(payload.closed_coupons || 0);
         if (isAllMode) { window._allHasManualAccounting = !!payload.has_manual_accounting; window._allAccountingResult = payload.accounting_result; }
         else if (window._manualAccountPortfolioId !== portfolioId) { window._manualAccountState = null; window._manualAccountPortfolioId = portfolioId; }
         // Keep custom (off-exchange) items: they carry is_traded=false by design,

@@ -95,6 +95,20 @@ def _quotation(q: dict | None) -> float:
     return int(q.get("units") or 0) + int(q.get("nano") or 0) / 1_000_000_000
 
 
+def _coupon_minor(payment: dict) -> int:
+    """MoneyValue in hundredths of the original currency. Never infer an FX rate."""
+    if not re.fullmatch("[a-zA-Z]{3}", payment.get("currency", "")):
+        raise ValueError("Expected coupon currency")
+    units, nano = str(payment.get("units", "0")), str(payment.get("nano", 0))
+    if not units.isdigit() or not nano.isdigit() or int(nano) >= 1_000_000_000:
+        raise ValueError("Invalid coupon amount")
+    kopecks, rest = divmod(int(nano), 10_000_000)
+    minor = int(units) * 100 + kopecks
+    if rest or not 0 < minor < 2**63:
+        raise ValueError("Invalid coupon precision or amount")
+    return minor
+
+
 def _instant(value: str) -> datetime:
     # Python 3.10 accepts only three or six subsecond digits. Tied fills
     # after truncation are ambiguous and are left for review.
@@ -331,6 +345,14 @@ class TBankService:
                         )))):
                     raise TBankError("Не удалось сверить операции Т-Банка")
                 ids.add(op["id"])
+                if op["type"] == "OPERATION_TYPE_COUPON":
+                    if (not isinstance(op["id"], str) or not op["id"].strip()
+                            or not isinstance(op.get("figi"), str) or not op["figi"].strip()
+                            or op.get("instrumentType") not in (None, "bond")
+                            or _instant(op["date"]) > _instant(to_date)):
+                        raise TBankError("Invalid coupon identity or date")
+                    op["coupon_currency"] = op["payment"]["currency"].lower()
+                    op["coupon_minor"] = _coupon_minor(op["payment"])
                 out.append({**op, "operation_type": op["type"], "payment": _money_value(op.get("payment"))})
             if page.get("hasNext") is False:
                 return out
@@ -356,7 +378,8 @@ class TBankService:
             )
             otype = op.get("operation_type", "")
             if otype == "OPERATION_TYPE_COUPON":
-                entry["coupons"] += float(op.get("payment") or 0.0)
+                if op.get("coupon_currency", "rub") == "rub":
+                    entry["coupons"] += float(op.get("payment") or 0.0)
             elif otype in ("OPERATION_TYPE_BUY", "OPERATION_TYPE_BUY_CARD"):
                 d = op.get("date") or ""
                 if d and (entry["first_buy"] is None or d < entry["first_buy"]):
@@ -479,6 +502,24 @@ class TBankService:
         added = updated = removed = 0
         present = set()
         previous = storage.get_tbank_coupons(portfolio_id)
+        receipts = {}
+        if not errors:
+            try:
+                events = [
+                    (op["id"], op["figi"], _instant(op["date"]).astimezone(timezone.utc).isoformat(),
+                     op["coupon_currency"], op["coupon_minor"])
+                    for op in operations if op["operation_type"] == "OPERATION_TYPE_COUPON"
+                ]
+                receipts = storage.merge_coupon_events(portfolio_id, account_id, events)
+                # Compare RUB to RUB when upgrading an old mixed-currency projection.
+                for figi, rub in storage.currency_overrides(portfolio_id).items():
+                    if figi in previous:
+                        previous[figi]["coupons_total"] = rub
+            except Exception as exc:
+                logger.warning("Coupon journal rejected: %s", type(exc).__name__)
+                errors.append("журнал купонов")
+                totals = {}
+
         for item in api_items:
             ticker, figi = item["ticker"], item["figi"]
             old = db_map.get(ticker)
@@ -504,8 +545,19 @@ class TBankService:
                 # Never replay a sold/missing FIGI or shrink a known total when
                 # the rolling history window no longer includes earlier payments.
                 data = totals.get(figi)
+                if not data and figi in receipts:
+                    data = {"first_buy": None}
                 if data:
                     prior = previous.get(figi, {})
+                    # Only use accumulated receipts for the active coupon projection.
+                    # Closing a position still requires the original broker journal.
+                    if figi in receipts:
+                        data = dict(data, coupons=receipts[figi] / 100)
+                        prior_buy = prior.get("first_buy_date")
+                        if prior_buy and (
+                            not data["first_buy"] or _instant(prior_buy) < _instant(data["first_buy"])
+                        ):
+                            data["first_buy"] = prior_buy
                     if not _covers_prior(data, prior):
                         errors.append(ticker)
                         continue
