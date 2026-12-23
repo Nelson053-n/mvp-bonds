@@ -149,7 +149,16 @@ async def test_articles_in_indexnow_list():
     assert len(urls) == len(set(urls))
 
 
-async def test_uchebnik_links_to_new_articles_and_not_shadowed(client):
+async def test_uchebnik_links_to_new_articles_and_not_shadowed(client, monkeypatch):
+    # Exercise the real /bond route without depending on live exchange availability.
+    from app.api import bond_pages
+
+    async def catalog():
+        return [{"ticker": "SU26238RMFS4", "name": "ОФЗ 26238", "price": 55.5,
+                 "market_yield": 14.5, "maturity": "2036-05-15", "board": "TQOB"}]
+
+    monkeypatch.setattr(bond_pages, "_catalog_bonds", catalog)
+    monkeypatch.setattr(bond_pages, "_catalog_pages_cache", {})
     resp = await client.get("/uchebnik")
     assert resp.status_code == 200
     assert len(re.findall(r"<h1[ >]", resp.text)) == 1

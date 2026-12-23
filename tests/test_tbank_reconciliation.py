@@ -48,6 +48,10 @@ def test_confirm_is_atomic_and_scoped(tmp_path):
     with service._connect() as db:
         assert db.execute("SELECT last_sync_error FROM portfolio_sync").fetchone()[0] == pending
         db.execute("DROP TRIGGER fail")
+        db.execute("INSERT INTO sync_locks VALUES(1)")
+    assert service.confirm_tbank_removal(1, pending, ["A"]) == -1
+    with service._connect() as db:
+        db.execute("DELETE FROM sync_locks")
     assert service.confirm_tbank_removal(1, pending, ["A"]) == 1
     assert service.confirm_tbank_removal(1, pending, ["A"]) == -1
     with service._connect() as db:
