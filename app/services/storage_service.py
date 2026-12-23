@@ -1815,6 +1815,34 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             for row in rows
         ]
 
+    def confirm_tbank_removal(self, portfolio_id: int, expected: str, tickers: list[str]) -> int:
+        """Consume the current review once, without racing a new sync or losing coupons."""
+        from datetime import datetime, timezone
+
+        if not expected.startswith("PENDING_REMOVAL:"):
+            return 0
+        pending = set(expected.split(":", 1)[1].split(","))
+        if not set(tickers) <= pending:
+            return 0
+        with self._connect() as conn:
+            changed = conn.execute(
+                """UPDATE portfolio_sync SET last_sync_error = NULL
+                   WHERE portfolio_id = ? AND last_sync_error = ?
+                   AND NOT EXISTS (SELECT 1 FROM sync_locks WHERE portfolio_id = ?)""",
+                (portfolio_id, expected, portfolio_id),
+            )
+            if changed.rowcount != 1:
+                return -1
+            if not tickers:
+                return 0
+            placeholders = ",".join("?" for _ in tickers)
+            return conn.execute(
+                f"""UPDATE portfolio_items SET deleted_at = ?
+                    WHERE portfolio_id = ? AND source = 'tbank' AND deleted_at IS NULL
+                    AND ticker IN ({placeholders})""",
+                (datetime.now(timezone.utc).isoformat(), portfolio_id, *tickers),
+            ).rowcount
+
     def soft_delete_tbank_items(self, portfolio_id: int, tickers: list[str]) -> int:
         """Soft-delete tbank items by ticker list. Returns count deleted."""
         from datetime import datetime, timezone

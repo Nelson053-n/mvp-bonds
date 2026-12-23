@@ -246,8 +246,7 @@ class TBankService:
     def _operations_to_coupons_and_buys(operations: list[dict]) -> dict[str, dict]:
         """Aggregate operations by figi → {coupons, first_buy, has_sell, last_sell}.
 
-        has_sell/last_sell let the sync tell an actual sale (position legitimately
-        gone) apart from a position that merely vanished from a flaky API response.
+        Sale metadata is historical. It cannot prove a zero current balance.
         """
         agg: dict[str, dict] = {}
         for op in operations:
@@ -406,11 +405,7 @@ class TBankService:
                 logger.warning("sync_portfolio: error processing %s: %s", key, exc)
                 errors.append(api_item["ticker"])
 
-        # Realized coupons + sell facts from the operations journal. Fetched BEFORE
-        # handling disappeared positions so we can tell a real sale apart from a
-        # position that merely fell out of a flaky GetPortfolio response.
-        # (best-effort: never fail the sync on a journal error)
-        agg: dict[str, dict] = {}
+        # Best-effort coupon refresh, independent of position reconciliation.
         try:
             from datetime import datetime, timezone
             now_dt = datetime.now(timezone.utc)
@@ -432,31 +427,12 @@ class TBankService:
                 portfolio_id, exc,
             )
 
-        # Positions present in DB but gone from broker. If the journal confirms a
-        # SELL for that figi, the position was genuinely closed → auto-remove it
-        # (and drop its coupon record) so it stops counting as phantom profit.
-        # Without a confirmed sale we keep the old conservative behaviour: report
-        # it as a removal candidate for the user to confirm.
+        # The journal is bounded and lacks executed quantities. A sale may be
+        # partial or precede a repurchase. Only the owner can confirm closure.
+        for key, item in db_map.items():
+            if key not in api_map and (not bonds_only or item["instrument_type"] == "bond"):
+                removed_candidates.append(item["ticker"])
         removed = 0
-        for key, db_item in db_map.items():
-            if key in api_map:
-                continue
-            figi = db_item.get("figi")
-            sold = bool(figi and agg.get(figi, {}).get("has_sell"))
-            if sold:
-                try:
-                    storage.delete_item(db_item["id"], portfolio_id)
-                    storage.delete_tbank_coupons(portfolio_id, figi)
-                    removed += 1
-                    logger.info(
-                        "AUDIT tbank_sync auto-removed sold position: portfolio_id=%d ticker=%s figi=%s",
-                        portfolio_id, db_item["ticker"], figi,
-                    )
-                except Exception as exc:
-                    logger.warning("sync_portfolio: failed to remove sold %s: %s", db_item["ticker"], exc)
-                    removed_candidates.append(db_item["ticker"])
-            else:
-                removed_candidates.append(db_item["ticker"])
 
         if added > 0 or updated > 0 or removed > 0:
             cache_service.invalidate(portfolio_id)

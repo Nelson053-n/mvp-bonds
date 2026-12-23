@@ -397,20 +397,15 @@ async def tbank_sync_confirm_removal(
     if not cfg:
         raise HTTPException(status_code=404, detail="Синхронизация не настроена")
 
-    removed = 0
-    if payload.confirm and payload.tickers:
-        removed = storage_service.soft_delete_tbank_items(payload.portfolio_id, payload.tickers)
-        if removed > 0:
-            cache_service.invalidate(payload.portfolio_id)
-
-    # Clear PENDING_REMOVAL from last_sync_error
-    current_error = cfg.get("last_sync_error", "") or ""
-    if current_error.startswith("PENDING_REMOVAL:"):
-        storage_service.update_sync_status(
-            payload.portfolio_id,
-            cfg["last_sync_at"] or "",
-            None,
-        )
+    current = cfg.get("last_sync_error") or ""
+    selected = payload.tickers if payload.confirm else []
+    if not set(selected) <= set(parse_pending_removal(current)):
+        raise HTTPException(status_code=409, detail="Список позиций изменился. Обновите портфель.")
+    removed = storage_service.confirm_tbank_removal(payload.portfolio_id, current, selected)
+    if removed < 0:
+        raise HTTPException(status_code=409, detail="Синхронизация изменилась. Обновите портфель.")
+    if removed:
+        cache_service.invalidate(payload.portfolio_id)
 
     logger.info(
         "AUDIT tbank_confirm_removal: user_id=%d portfolio_id=%d confirm=%s removed=%d",
