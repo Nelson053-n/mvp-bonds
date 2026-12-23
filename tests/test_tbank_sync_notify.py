@@ -48,6 +48,10 @@ async def test_ok_to_error_sends_once(setup, monkeypatch):
     assert "Мой &lt;портфель&gt;" in text
     assert "временно недоступен" in text
     assert "504" not in text and "bot-token" not in text
+    await _sync(pid)
+    rows = storage_service.coupon_history(pid)["items"]
+    assert [row["notification"] for row in rows] == ["suppressed", "sync_sent"]
+    assert all(row["status"] == "unavailable" and row["sync_status"] == "error" for row in rows)
 
 
 async def test_error_to_error_silent(setup, monkeypatch):

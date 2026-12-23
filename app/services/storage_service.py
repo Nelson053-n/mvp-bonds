@@ -135,7 +135,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 21
+    SCHEMA_VERSION = 22
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -191,6 +191,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (19, self._migration_v19),
             (20, self._migration_v20),
             (21, self._migration_v21),
+            (22, self._migration_v22),
         ]
 
         for version, migrate in migrations:
@@ -201,6 +202,18 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v22(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS coupon_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                portfolio_id INTEGER NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+                checked_at TEXT NOT NULL, status TEXT NOT NULL, sync_status TEXT NOT NULL,
+                mismatches INTEGER, duplicates INTEGER, possible_duplicates INTEGER,
+                notification TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS coupon_history_page ON coupon_history(portfolio_id,id)")
 
     def _migration_v21(self, conn: sqlite3.Connection) -> None:
         conn.execute("""

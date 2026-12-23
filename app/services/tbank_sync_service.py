@@ -55,7 +55,7 @@ def _prev_error_is_real(portfolio_id: int) -> bool:
     return bool(prev) and not prev.startswith(_PENDING_REMOVAL_PREFIX)
 
 
-async def _notify_sync_failed(portfolio_id: int, auth_error: bool) -> None:
+async def _notify_sync_failed(portfolio_id: int, auth_error: bool) -> str:
     """Одно Telegram-сообщение владельцу при переходе «ок → ошибка».
 
     Вызывающий отвечает за проверку перехода. Любой сбой здесь только логируется:
@@ -68,7 +68,7 @@ async def _notify_sync_failed(portfolio_id: int, auth_error: bool) -> None:
         owner = storage_service.get_user_by_id(portfolio["user_id"]) if portfolio else None
         chat_id = (owner or {}).get("tg_chat_id")
         if not token or not chat_id:
-            return
+            return "unconfigured"
         name = escape(str(portfolio.get("name") or ""))
         if auth_error:
             text = (
@@ -81,9 +81,11 @@ async def _notify_sync_failed(portfolio_id: int, auth_error: bool) -> None:
                 f"⚠️ Синхронизация портфеля «{name}» с Т-Банком не удалась: "
                 "Т-Банк временно недоступен. Приложение повторит попытку само."
             )
-        await notification_service.send_telegram(token, str(chat_id), text)
+        sent = await notification_service.send_telegram(token, str(chat_id), text)
+        return "sync_sent" if sent else "failed"
     except Exception:
         logger.exception("sync_portfolio %d: не удалось отправить уведомление об ошибке", portfolio_id)
+        return "failed"
 
 
 COUPON_WARNINGS = {
@@ -96,16 +98,16 @@ COUPON_WARNINGS = {
 }
 
 
-async def _check_coupons(pid, account, result, now):
+async def _check_coupons(pid, account, result, now, counts=None):
     check = result.pop("_coupon_check", None)
     try:
-        status, notify = storage_service.reconcile_coupons(pid, account, check, now)
+        status, notify = storage_service.reconcile_coupons(pid, account, check, now, counts)
     except Exception:
         logger.warning("Coupon reconciliation unavailable for portfolio_id=%d", pid)
         status, notify = "unavailable", False
     result["coupon_status"] = status
     if not notify:
-        return
+        return "none" if status in ("ok", "unavailable") else "suppressed"
     try:
         portfolio = storage_service.get_portfolio(pid)
         owner = storage_service.get_user_by_id(portfolio["user_id"]) if portfolio else None
@@ -115,9 +117,16 @@ async def _check_coupons(pid, account, result, now):
             name = escape(str(portfolio.get("name") or ""))
             text = f"⚠️ BondAI · «{name}» — {COUPON_WARNINGS[status]}."
             if await notification_service.send_telegram(token, str(chat), text):
-                storage_service.mark_coupon_check_sent(pid, account, now)
+                try:
+                    storage_service.mark_coupon_check_sent(pid, account, now)
+                except Exception:
+                    logger.exception("Failed to mark coupon alert for portfolio_id=%d", pid)
+                return "sent"
+            return "failed"
+        return "unconfigured"
     except Exception:
         logger.warning("Coupon notification failed for portfolio_id=%d", pid)
+        return "failed"
 
 
 async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
@@ -131,6 +140,8 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
         logger.debug("sync_portfolio %d: already in progress, skipping", portfolio_id)
         return {"skipped": True, "added": 0, "updated": 0, "removed_candidates": [], "errors": []}
 
+    counts = {}
+    status, sync_status, notification = "unavailable", "error", "none"
     try:
         token, migrated_enc = decrypt_and_maybe_migrate(cfg["tbank_token_enc"])
         if migrated_enc is not None:
@@ -148,7 +159,8 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
 
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        await _check_coupons(portfolio_id, cfg["tbank_account_id"], result, now_iso)
+        notification = await _check_coupons(portfolio_id, cfg["tbank_account_id"], result, now_iso, counts)
+        status = result["coupon_status"]
         error = None
         if result.get("errors"):
             error = "Синхронизация не завершена. Проверьте " + ", ".join(result["errors"])
@@ -157,6 +169,7 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
             portfolio_id, now_iso, sync_status_message(error, result["removed_candidates"]),
         )
 
+        sync_status = "partial" if error else "ok"
         return result
 
     except TBankError as exc:
@@ -171,15 +184,24 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
             logger.warning(
                 "sync_portfolio %d: auth error, sync disabled: %s", portfolio_id, exc.message
             )
+        notification = "suppressed"
         if not was_failing:
-            await _notify_sync_failed(portfolio_id, auth_error)
+            notification = await _notify_sync_failed(portfolio_id, auth_error)
         raise
     except Exception as exc:
         now_iso = datetime.now(timezone.utc).isoformat()
         was_failing = _prev_error_is_real(portfolio_id)
         storage_service.update_sync_status(portfolio_id, now_iso, str(exc)[:500])
+        notification = "suppressed"
         if not was_failing:
-            await _notify_sync_failed(portfolio_id, False)
+            notification = await _notify_sync_failed(portfolio_id, False)
         raise
     finally:
-        storage_service.release_sync_lock(portfolio_id)
+        try:
+            storage_service.save_coupon_history(
+                portfolio_id, datetime.now(timezone.utc).isoformat(), status, sync_status, counts, notification,
+            )
+        except Exception:
+            logger.exception("Cannot save coupon history for portfolio_id=%d", portfolio_id)
+        finally:
+            storage_service.release_sync_lock(portfolio_id)

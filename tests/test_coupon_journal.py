@@ -269,6 +269,9 @@ async def test_coupon_alert_retry_once_and_rearm(broker, monkeypatch):
     b.journal["items"] = []
     await b.sync()
     assert send.await_count == 3
+    rows = b.db.coupon_history(b.pid)["items"]
+    assert [r["notification"] for r in rows] == ["sent", "none", "suppressed", "sent", "failed", "none"]
+    assert [r["mismatches"] for r in rows] == [1, 0, 1, 1, 1, 0]
 
 
 async def test_coupon_duplicate_conflict_scope_and_window(broker):
@@ -288,6 +291,9 @@ async def test_coupon_duplicate_conflict_scope_and_window(broker):
     b.journal = None
     assert (await b.sync())["coupon_status"] == "unavailable"
     assert b.db.coupon_check_status(b.pid)["status"] == "possible_duplicate"
+    rows = b.db.coupon_history(b.pid)["items"]
+    assert [r["status"] for r in rows] == ["unavailable", "possible_duplicate", "conflict", "duplicate", "ok"]
+    assert rows[1]["possible_duplicates"] == 1 and rows[0]["mismatches"] is None
     b.db.upsert_sync_config(b.pid, "fake", "test", "other", True)
     assert b.db.coupon_check_status(b.pid) is None
 
@@ -300,3 +306,32 @@ async def test_coupon_projection_mismatch_and_repair(broker, monkeypatch):
         patch.setattr(b.db, "upsert_tbank_coupons", lambda *a: None)
         assert (await b.sync())["coupon_status"] == "projection"
     assert (await b.sync())["coupon_status"] == "ok"
+
+
+async def test_history_api(broker, client, auth_headers):
+    b = broker
+    path = "/tbank/sync/coupon-history"
+
+    async def get(**params):
+        response = await client.get(path, params={"portfolio_id": b.pid, **params}, headers=auth_headers)
+        assert "no-store" in response.headers["cache-control"]
+        assert response.status_code == 200
+        return response.json()
+
+    assert (await get()) == {"items": [], "more": False}
+    await b.sync()
+    row, = (await get())["items"]
+    assert row["checked_at"] and row["status"] == row["sync_status"] == "ok"
+    assert row["mismatches"] == row["duplicates"] == row["possible_duplicates"] == 0
+    assert row["notification"] == "none"
+    assert not {"account_id", "portfolio_id", "token", "chat_id"} & row.keys()
+    assert (await client.get(path, params={"portfolio_id": b.pid})).status_code in (401, 403)
+    for _ in range(20):
+        b.db.save_coupon_history(b.pid, row["checked_at"], "unavailable", "error", {}, "failed")
+    page = await get()
+    assert page["more"] and len(page["items"]) == 20
+    assert page["items"][0]["duplicates"] is None
+    assert await get(before=page["items"][-1]["id"]) == {"items": [row], "more": False}
+    with pytest.raises(tbank.HTTPException) as exc:
+        await tbank.coupon_history(tbank.Response(), b.pid, None, {"sub": -1})
+    assert exc.value.status_code == 403

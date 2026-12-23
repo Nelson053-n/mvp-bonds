@@ -4601,8 +4601,81 @@
           tbankRemovalModal.style.display = '';
         }
 
+        const historyBox = document.getElementById('coupon-history');
+        const runs = document.getElementById('coupon-runs');
+        const older = document.getElementById('older-checks');
+        let historyRequest = 0;
+        const checkLabels = {
+          ok: 'Совпадает', mismatch: 'Расхождение с Т-Банком', conflict: 'Изменена выплата',
+          projection: 'Расхождение суммы в портфеле', duplicate: 'Обнаружен дубль',
+          possible_duplicate: 'Возможный дубль', unavailable: 'Не проверено'
+        };
+        const telegramLabels = {
+          none: 'не требовалось', sent: 'отправлено о купонах', sync_sent: 'отправлено о сбое синхронизации',
+          suppressed: 'повтор пропущен', failed: 'отправка не подтверждена', unconfigured: 'не подключён'
+        };
+
+        async function loadChecks(before) {
+          const pid = _currentSyncPortfolioId;
+          const request = ++historyRequest;
+          older.hidden = true;
+          if (!before) runs.replaceChildren();
+          const info = document.createElement('p');
+          info.textContent = 'Загрузка…';
+          runs.append(info);
+          try {
+            const query = new URLSearchParams({portfolio_id: pid});
+            if (before) query.set('before', before);
+            const response = await apiFetch('/tbank/sync/coupon-history?' + query);
+            if (!response.ok) throw new Error();
+            const page = await response.json();
+            if (request !== historyRequest || pid !== _currentSyncPortfolioId) return;
+            if (!page.items.length) {
+              info.textContent = 'История появится после следующей синхронизации.';
+              return;
+            }
+            info.remove();
+            for (const row of page.items) {
+              const card = document.createElement('div');
+              card.style.cssText = 'font-size:13px;line-height:1.6;padding:10px 0;border-bottom:1px solid #8884';
+              const title = document.createElement('strong');
+              const sync = {ok:'', partial:' · Частичная синхронизация', error:' · Ошибка синхронизации'};
+              title.textContent = new Date(row.checked_at).toLocaleString('ru-RU') + ' · ' +
+                (checkLabels[row.status] || 'Неизвестно') + (sync[row.sync_status] || '');
+              const details = document.createElement('div');
+              // Import stops on the first conflict or repeated broker operation.
+              const mismatch = ['projection', 'conflict'].includes(row.status) ? '≥1' : '—';
+              const duplicate = row.status === 'duplicate' ? '≥1' : '—';
+              const possible = row.status === 'possible_duplicate' ? '≥1' : '—';
+              details.textContent = 'Расхождения: ' + (row.mismatches ?? mismatch) +
+                ' · Дубли: ' + (row.duplicates ?? duplicate) + ' · Возможные дубли: ' + (row.possible_duplicates ?? possible);
+              const notice = document.createElement('div');
+              notice.textContent = 'Telegram: ' + (telegramLabels[row.notification] || '—');
+              card.append(title, details, notice);
+              runs.append(card);
+            }
+            older.hidden = !page.more;
+            older.textContent = 'Показать ещё';
+            older.onclick = () => loadChecks(page.items[page.items.length - 1].id);
+          } catch (_) {
+            if (request !== historyRequest) return;
+            info.textContent = 'Не удалось загрузить историю.';
+            older.hidden = false;
+            older.textContent = 'Повторить';
+            older.onclick = () => { info.remove(); loadChecks(before); };
+          }
+        }
+        historyBox.addEventListener('toggle', () => {
+          if (historyBox.open && _currentSyncPortfolioId) loadChecks();
+        });
+
         async function loadTbankSyncStatus(portfolioId) {
+          historyRequest++;
+          runs.replaceChildren();
+          older.hidden = true;
+          historyBox.hidden = !portfolioId;
           _currentSyncPortfolioId = portfolioId;
+          if (portfolioId && historyBox.open) loadChecks();
           _pendingRemovalTickers = [];
           tbankRemovalModal.style.display = 'none';
           tbankSyncStatusBox.style.display = 'none';
