@@ -857,6 +857,13 @@
                 </div>
                 <div id="tbank-sync-status-box" style="display:none;font-size:12px;color:var(--text-muted);margin-bottom:0;"></div>
 
+                <details id="coupon-history" hidden>
+                  <summary style="cursor:pointer;font-weight:600">История сверок купонов</summary>
+                  <p style="font-size:12px;color:var(--text-muted)">Время местное. Прочерк означает, что нет точных данных. Статус Telegram отражает отправку, а не прочтение.</p>
+                  <div id="coupon-runs" style="max-height:340px;overflow:auto" aria-live="polite"></div>
+                  <button type="button" id="older-checks" hidden>Показать ещё</button>
+                </details>
+
                 <!-- Step 1: Token -->
                 <div class="field">
                   <label for="tbank-token" data-i18n="io.tbankToken">Токен (read-only)</label>
@@ -1753,7 +1760,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=178"></script>
+    <script src="/static/app.js?v=179"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

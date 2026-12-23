@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_user, user_can_autosync, FREE_AUTOSYNC_DAYS, portfolio_limit_refusal
@@ -283,6 +283,18 @@ async def tbank_sync_enable(
         "coupon_warning": COUPON_WARNINGS.get(result.get("coupon_status")),
         "sync_error": sync_error,
     }
+
+
+@router.get("/sync/coupon-history")
+async def coupon_history(
+    response: Response,
+    portfolio_id: int,
+    before: int | None = Query(None, gt=0, le=2**63-1),
+    current_user: dict = Depends(get_current_user),
+) -> dict:
+    _get_portfolio_or_403(portfolio_id, current_user["sub"])
+    response.headers["Cache-Control"] = "private, no-store"
+    return storage_service.coupon_history(portfolio_id, before)
 
 
 @router.get("/sync/status")

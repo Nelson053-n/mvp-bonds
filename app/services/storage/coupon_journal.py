@@ -1,4 +1,5 @@
 """Confirmed T-Bank receipts, separate from positions and cash movements."""
+import sqlite3
 
 
 class CouponJournalMixin:
@@ -95,7 +96,7 @@ class CouponJournalMixin:
         return minor / 100
 
     @staticmethod
-    def _compare_coupons(conn, scope, check):
+    def _compare_coupons(conn, scope, check, counts):
         """Compare the complete broker window and the lifetime RUB projection separately."""
         if not isinstance(check, tuple):
             return check or "unavailable"
@@ -105,12 +106,19 @@ class CouponJournalMixin:
             "WHERE portfolio_id=? AND account_id=? AND paid_at>=? AND paid_at<=?",
             (*scope, since, until),
         )]
-        if len({row[0] for row in events}) != len(events):
+        expected = {row[0]: row[1:] for row in events}
+        stored = {row[0]: row[1:] for row in actual}
+        counts["duplicates"] = len(events) - len(expected)
+        if counts["duplicates"]:
             return "duplicate"
-        if set(events) != set(actual):
+        counts["mismatches"] = sum(
+            expected.get(key) != stored.get(key) for key in expected.keys() | stored.keys()
+        )
+        # Equal payments with distinct IDs may be legitimate split payments.
+        counts["possible_duplicates"] = len(actual) - len(set(stored.values()))
+        if counts["mismatches"]:
             return "mismatch"
-        if len({row[1:] for row in actual}) != len(actual):
-            # Distinct IDs can be legitimate split payments. Never delete them.
+        if counts["possible_duplicates"]:
             return "possible_duplicate"
         projected = conn.execute("""
             SELECT p.figi, c.coupons_total,
@@ -126,14 +134,16 @@ class CouponJournalMixin:
         seen = set()
         for figi, total, minor, fx in projected:
             if figi and figi in seen and minor:
+                counts["possible_duplicates"] = None
                 return "possible_duplicate"
             seen.add(figi)
             # For mixed currencies the UI uses the RUB-only journal override.
             if not fx and round((total or 0) * 100) != minor:
+                counts["mismatches"] = None
                 return "projection"
         return "ok"
 
-    def reconcile_coupons(self, pid, account, check, now):
+    def reconcile_coupons(self, pid, account, check, now, counts=None):
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             scope = (pid, account)
@@ -142,7 +152,8 @@ class CouponJournalMixin:
                 scope,
             ).fetchone():
                 return "unavailable", False
-            status = self._compare_coupons(conn, scope, check)
+            counts = {} if counts is None else counts
+            status = self._compare_coupons(conn, scope, check, counts)
             if status == "unavailable":
                 # An incomplete page cannot clear or re-arm an existing incident.
                 prior = conn.execute(
@@ -173,3 +184,22 @@ class CouponJournalMixin:
         with self._connect() as conn:
             conn.execute("UPDATE coupon_checks SET notified=1 WHERE portfolio_id=? AND account_id=? AND checked_at=?",
                          (pid, account, now))
+
+    def save_coupon_history(self, pid, when, status, sync_status, counts, notification):
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO coupon_history
+                (portfolio_id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (pid, when, status, sync_status, counts.get("mismatches"), counts.get("duplicates"),
+                  counts.get("possible_duplicates"), notification))
+
+    def coupon_history(self, pid, before=None):
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("""
+                SELECT id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification
+                FROM coupon_history WHERE portfolio_id=? AND id<?
+                ORDER BY id DESC LIMIT 21
+            """, (pid, before if before is not None else 2**63-1)).fetchall()
+        return {"items": [dict(row) for row in rows[:20]], "more": len(rows) > 20}
