@@ -6,6 +6,7 @@ cached in-memory for _PAGE_TTL seconds and served with public Cache-Control,
 so crawler traffic never hammers MOEX/SmartLab.
 """
 import asyncio
+from collections import deque
 import json
 import logging
 import math
@@ -50,6 +51,7 @@ _PAGE_STALE_TTL = 6 * 3600
 _page_cache: dict[str, tuple[str, float]] = {}
 _page_locks: dict[str, asyncio.Lock] = {}
 _page_slots = asyncio.Semaphore(6)
+_catalog_fallbacks: deque[float] = deque()
 _notfound_cache: dict[str, float] = {}
 _catalog_cache: tuple[str, float] | None = None
 _sitemap_cache: tuple[str, float] | None = None
@@ -724,10 +726,17 @@ async def _build_bond_page(secid: str) -> str | None:
     """
     all_bonds = await _catalog_bonds()
     me = next((b for b in all_bonds if b["ticker"] == secid), None)
-    if me is None and not {"TQCB", "TQOB"}.issubset({b.get("board") for b in all_bonds}):
-        raise _BondUpstreamError(secid)
+    # Missing boards cannot establish a 404. Limit direct lookups during catalog outages.
+    complete = {"TQCB", "TQOB"}.issubset({b.get("board") for b in all_bonds})
+    if me is None and not complete:
+        now = time.monotonic()
+        while _catalog_fallbacks and _catalog_fallbacks[0] <= now - 60:
+            _catalog_fallbacks.popleft()
+        if len(_catalog_fallbacks) >= 12:
+            raise _BondUpstreamError(secid)
+        _catalog_fallbacks.append(now)
     try:
-        if me is None:
+        if me is None and complete:
             raise PriceNotFoundError(secid, "облигация")
         snapshot = await moex_service.get_bond_snapshot(secid, rating_optional=True)
     except PriceNotFoundError:

@@ -168,3 +168,15 @@ def test_concurrent_reset_misses_charged():
     with ThreadPoolExecutor(max_workers=5) as executor:
         assert list(executor.map(lambda i: db.consume_password_reset_code('invalid', uid, now), range(5))) == [None]*5
     assert db.consume_password_reset_code('827391', uid, now) is None
+
+
+async def test_partial_catalog_has_bounded_fallback(client, monkeypatch):
+    from app.api import bond_pages
+    from collections import deque
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(bond_pages, '_catalog_fallbacks', deque([time.monotonic()] * 12))
+    monkeypatch.setattr(bond_pages, '_catalog_bonds', AsyncMock(return_value=[]))
+    remote = AsyncMock()
+    monkeypatch.setattr(bond_pages.moex_service, 'get_bond_snapshot', remote)
+    assert (await client.get('/bond/RU0000001235')).status_code == 503
+    remote.assert_not_called()
