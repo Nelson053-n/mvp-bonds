@@ -93,7 +93,7 @@ async def test_password_reset_email_goes_through_mailer(smtp) -> None:
 
 
 async def test_change_email_sends_confirmation(client, auth_headers, smtp) -> None:
-    r = await client.post("/auth/change-email", json={"email": "u@example.com"}, headers=auth_headers)
+    r = await client.post("/auth/change-email", json={"current_password": "fixture", "email": "u@example.com"}, headers=auth_headers)
     assert r.status_code == 200, r.text
     assert r.json()["smtp_available"] is True
     assert [to for _, to, _ in smtp] == [["u@example.com"]]
@@ -150,3 +150,8 @@ async def test_system_alerts_stay_on_alert_mailbox(smtp, monkeypatch) -> None:
     monkeypatch.setattr(settings, "alert_email", "alert@bondai.ru")
     assert await notification_service.send_alert_email("Тема", "Текст") is True
     assert smtp[-1][0] == "alert@bondai.ru"
+
+@pytest.fixture(autouse=True)
+def recovery_password(monkeypatch):
+    from app.services.auth_service import auth_service
+    monkeypatch.setattr(auth_service, "verify_password", lambda uid, password: password == "fixture")

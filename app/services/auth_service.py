@@ -98,11 +98,11 @@ class AuthService:
         # Rate limit by IP first (defends against credential-stuffing across many usernames),
         # then by username (defends against single-target bruteforce + enumeration).
         if not self._check_login_ip_rate_limit(client_ip):
-            logger.warning("Login rate limit exceeded for ip=%s username=%s", client_ip, username)
+            logger.warning("Login rate limit exceeded for ip=%s", client_ip)
             return None
         rate_key = f"login:{username}"
         if not self._check_login_rate_limit(rate_key):
-            logger.warning("Login rate limit exceeded for username=%s ip=%s", username, client_ip)
+            logger.warning("Account login limit exceeded for ip=%s", client_ip)
             return None
 
         user = storage_service.get_user_by_username(username)
@@ -152,6 +152,10 @@ class AuthService:
         )
         return token
 
+    def verify_password(self, user_id: int, password: str) -> bool:
+        user = storage_service.get_user_by_id(user_id)
+        return bool(user and bcrypt.checkpw(_bcrypt_bytes(password), user["password_hash"].encode()))
+
     def change_password(self, user_id: int, old_password: str, new_password: str) -> bool:
         """Change user password. Returns False if old password is wrong."""
         user = storage_service.get_user_by_id(user_id)
@@ -189,7 +193,7 @@ class AuthService:
         Rate-limit responses are also masked as 'sent'.
         """
         if not self._check_reset_rate_limit(username):
-            logger.warning("Reset rate limit exceeded for username=%s", username)
+            logger.warning("Reset rate limit exceeded")
             return "sent"
 
         user = storage_service.get_user_by_username_for_reset(username)
@@ -286,7 +290,7 @@ class AuthService:
         user = storage_service.get_user_by_username_for_reset(username)
         if not user:
             return False
-        user_id = storage_service.consume_password_reset_code(code, user["id"], now_ts)
+        user_id = storage_service.consume_password_reset_code(code, user["id"], now_ts, self._RESET_CODE_MAX_ATTEMPTS)
         if user_id is None:
             return False
 
@@ -320,27 +324,6 @@ class AuthService:
         if not allowed:
             logger.warning("Reset-confirm rate limit exceeded for ip=%s", client_ip)
         return not allowed
-
-    def register_failed_reset_attempt(self, username: str) -> None:
-        """Burn one attempt against every still-live code of this user.
-
-        Called when confirm_password_reset() returns False. Код сверяется только
-        с кодами указанного пользователя, поэтому и попытки списываются только
-        у них: любой его код умирает после _RESET_CODE_MAX_ATTEMPTS неверных
-        попыток с любых адресов, а чужие сбросы не страдают.
-        """
-        user = storage_service.get_user_by_username_for_reset(username)
-        if not user:
-            return
-        now_ts = int(time.time())
-        invalidated = storage_service.burn_password_reset_attempts(
-            user["id"], self._RESET_CODE_MAX_ATTEMPTS, now_ts
-        )
-        if invalidated:
-            logger.warning(
-                "Reset code(s) invalidated after %d failed attempts: count=%d",
-                self._RESET_CODE_MAX_ATTEMPTS, invalidated,
-            )
 
     async def change_email(self, user_id: int, email: str) -> dict:
         """Update user email. Returns dict with success flag and smtp_available."""

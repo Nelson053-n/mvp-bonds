@@ -123,7 +123,7 @@ async def test_link_status_pending_until_bot_consumes(client) -> None:
     from app.services.telegram_bot_service import TelegramBotService
     uid, h, _ = await _user(client, "fu_link")
     storage_service.update_user_tg_chat_id(uid, "111")   # уже был привязан
-    url = (await client.post("/auth/me/telegram/link", headers=h)).json()["url"]
+    url = (await client.post("/auth/me/telegram/link", json={"current_password":"secret12"}, headers=h)).json()["url"]
     st = (await client.get("/auth/me/telegram/link/status", headers=h)).json()
     assert st["pending"] is True                           # старый chat_id — ещё не успех
     bot = TelegramBotService()

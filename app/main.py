@@ -1054,7 +1054,7 @@ for _page_url, _page_path in {**_PUBLIC_HTML_PAGES, **_PRIVATE_HTML_PAGES}.items
 async def view_shared_portfolio(share_token: str) -> HTMLResponse:
     """View shared portfolio page (public endpoint, no auth required)."""
     portfolio = storage_service.get_portfolio_by_share_token(share_token)
-    if not portfolio:
+    if not portfolio or (portfolio.get("share_expires_at") and portfolio["share_expires_at"] <= int(time.time())):
         err_html = error_page_html(
             "\U0001f517", "Ссылка истекла или неверна",
             "Портфель по этой ссылке больше не доступен.",

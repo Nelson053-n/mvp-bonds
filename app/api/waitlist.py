@@ -1,6 +1,7 @@
 """Waitlist router for Pro plan email collection."""
 
 import re
+import sqlite3
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -20,15 +21,22 @@ async def join_waitlist(request: Request):
     except Exception:
         return JSONResponse(status_code=400, content={"detail": "Неверный формат запроса"})
 
-    email = (body.get("email") or "").strip().lower()
+    if not isinstance(body, dict) or not isinstance(body.get("email"), str) or len(body["email"]) > 254:
+        return JSONResponse(status_code=422, content={"detail": "Укажите корректный email"})
+    email = body["email"].strip().lower()
     if not email or not _EMAIL_RE.match(email):
         return JSONResponse(status_code=422, content={"detail": "Укажите корректный email"})
     if len(email) > 254:
         return JSONResponse(status_code=422, content={"detail": "Email слишком длинный"})
 
+    ip = request.client.host if request.client else "unknown"
+    if not storage_service.check_rate_limit(f"waitlist:{ip}", 3600, 10) or not storage_service.check_rate_limit("waitlist-global", 3600, 200):
+        return JSONResponse(status_code=429, content={"detail": "Повторите позже"})
     try:
         storage_service.add_waitlist_email(email)
-    except Exception:
+    except OverflowError:
+        return JSONResponse(status_code=503, content={"detail": "Список заполнен"})
+    except sqlite3.IntegrityError:
         return JSONResponse(status_code=200, content={"ok": True, "message": "Вы уже в списке ожидания!"})
 
     return JSONResponse(status_code=201, content={"ok": True, "message": "Вы в списке ожидания!"})

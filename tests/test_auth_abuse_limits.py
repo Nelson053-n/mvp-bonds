@@ -66,13 +66,13 @@ def smtp(monkeypatch):
 
 async def test_change_email_sends_only_on_change(client, auth_headers, smtp) -> None:
     for _ in range(3):
-        r = await client.post("/auth/change-email", json={"email": "same@example.com"}, headers=auth_headers)
+        r = await client.post("/auth/change-email", json={"current_password": "fixture", "email": "same@example.com"}, headers=auth_headers)
         assert r.status_code == 200
     assert smtp == [["same@example.com"]]
 
 
 async def test_change_email_rate_limited(client, auth_headers, smtp) -> None:
-    codes = [(await client.post("/auth/change-email", json={"email": f"a{i}@example.com"},
+    codes = [(await client.post("/auth/change-email", json={"current_password": "fixture", "email": f"a{i}@example.com"},
                                 headers=auth_headers)).status_code for i in range(6)]
     assert codes == [200] * 5 + [429]
     assert len(smtp) == 5
@@ -83,5 +83,10 @@ async def test_change_email_rate_limited(client, auth_headers, smtp) -> None:
     ("not-an-email", False), ("a@b", False), ("x@y.z, evil@ex.com", False), ("a b@c.d", False),
 ])
 async def test_change_email_format(client, auth_headers, smtp, email, ok) -> None:
-    r = await client.post("/auth/change-email", json={"email": email}, headers=auth_headers)
+    r = await client.post("/auth/change-email", json={"current_password": "fixture", "email": email}, headers=auth_headers)
     assert (r.status_code == 200) is ok, (email, r.status_code)
+
+@pytest.fixture(autouse=True)
+def recovery_password(monkeypatch):
+    from app.services.auth_service import auth_service
+    monkeypatch.setattr(auth_service, "verify_password", lambda uid, password: password == "fixture")

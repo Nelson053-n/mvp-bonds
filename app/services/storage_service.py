@@ -135,7 +135,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 22
+    SCHEMA_VERSION = 23
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -192,6 +192,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (20, self._migration_v20),
             (21, self._migration_v21),
             (22, self._migration_v22),
+            (23, self._migration_v23),
         ]
 
         for version, migrate in migrations:
@@ -202,6 +203,73 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v23(self, conn: sqlite3.Connection) -> None:
+        """Give every rate-limit row its own expiry timestamp."""
+        columns = {row[1]: row for row in conn.execute("PRAGMA table_info(rate_limits)")}
+        expires_at = columns.get("expires_at")
+        if expires_at is not None and expires_at[3]:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rate_limits_expires "
+                "ON rate_limits(expires_at)"
+            )
+            return
+
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            CREATE TABLE rate_limits_v23 (
+                key TEXT NOT NULL,
+                window_start INTEGER NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (key, window_start)
+            )
+            """
+        )
+        legacy_expiry = """
+            CASE
+                WHEN key LIKE 'test-entry:%' THEN window_start
+                WHEN key LIKE 'calendar:%'
+                  OR key LIKE 'alert-close:%'
+                  OR key LIKE 'manual_payments:%' THEN window_start + 60
+                WHEN key LIKE 'login:%'
+                  OR key LIKE 'refresh_ratings:%' THEN window_start + 300
+                WHEN key LIKE 'reset:%'
+                  OR key LIKE 'reset_confirm:%'
+                  OR key LIKE 'share_pw:%'
+                  OR key LIKE 'tg_link:%'
+                  OR key LIKE 'forgot:ip:%' THEN window_start + 900
+                ELSE window_start + 3600
+            END
+        """
+        if expires_at is None:
+            conn.execute(
+                f"""
+                INSERT INTO rate_limits_v23 (key, window_start, count, expires_at)
+                SELECT key, window_start, count, {legacy_expiry}
+                FROM rate_limits
+                """
+            )
+        else:
+            conn.execute(
+                f"""
+                INSERT INTO rate_limits_v23 (key, window_start, count, expires_at)
+                SELECT key, window_start, count, COALESCE(expires_at, {legacy_expiry})
+                FROM rate_limits
+                """
+            )
+        conn.execute("DROP TABLE rate_limits")
+        conn.execute("ALTER TABLE rate_limits_v23 RENAME TO rate_limits")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rate_limits_window "
+            "ON rate_limits(window_start)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rate_limits_expires "
+            "ON rate_limits(expires_at)"
+        )
 
     def _migration_v22(self, conn: sqlite3.Connection) -> None:
         conn.execute("""
@@ -418,6 +486,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                 key TEXT NOT NULL,
                 window_start INTEGER NOT NULL,
                 count INTEGER NOT NULL DEFAULT 1,
+                expires_at INTEGER NOT NULL,
                 PRIMARY KEY (key, window_start)
             )
             """
@@ -919,17 +988,20 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         import time
         now = int(time.time())
         window_start = now - (now % window_seconds)
+        expires_at = window_start + window_seconds
         with self._connect() as conn:
-            # Clean old windows
-            conn.execute("DELETE FROM rate_limits WHERE window_start < ?", (window_start - window_seconds,))
+            conn.execute("BEGIN IMMEDIATE")
+            # Every row is removed according to its own window, never the caller's.
+            conn.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
             row = conn.execute(
                 "SELECT count FROM rate_limits WHERE key = ? AND window_start = ?",
                 (key, window_start)
             ).fetchone()
             if row is None:
                 conn.execute(
-                    "INSERT INTO rate_limits (key, window_start, count) VALUES (?, ?, 1)",
-                    (key, window_start)
+                    "INSERT INTO rate_limits (key, window_start, count, expires_at) "
+                    "VALUES (?, ?, 1, ?)",
+                    (key, window_start, expires_at)
                 )
                 conn.commit()
                 return True
@@ -974,20 +1046,24 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                 "SELECT 1 FROM password_reset_codes WHERE code = ?", (code,)
             ).fetchone() is not None
 
-    def consume_password_reset_code(self, code: str, user_id: int, now_ts: int) -> int | None:
+    def consume_password_reset_code(self, code: str, user_id: int, now_ts: int, max_attempts: int = 5) -> int | None:
         """Atomically consume a valid (non-expired) code of THIS user. Returns user_id or None.
 
         Single-use: row is deleted on success so concurrent confirms can't reuse it.
         Код сверяется только среди кодов указанного пользователя.
         """
         with self._connect() as conn:
-            # Opportunistic GC of expired codes
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM password_reset_codes WHERE expires_at < ?", (now_ts,))
             row = conn.execute(
                 "DELETE FROM password_reset_codes WHERE code = ? AND user_id = ? AND expires_at >= ? "
                 "RETURNING user_id",
                 (code, user_id, now_ts),
             ).fetchone()
+            # Count a miss before releasing the same write lock used to compare the code.
+            if not row:
+                conn.execute("UPDATE password_reset_codes SET attempts=attempts+1 WHERE user_id=?", (user_id,))
+                conn.execute("DELETE FROM password_reset_codes WHERE user_id=? AND attempts>=?", (user_id, max_attempts))
             conn.commit()
             return int(row[0]) if row else None
 
@@ -1388,6 +1464,10 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT COUNT(*) FROM watchlist WHERE user_id=?", (user_id,)).fetchone()[0] >= 100:
+                from app.exceptions import ValidationError
+                raise ValidationError("В списке наблюдения максимум 100 бумаг")
             try:
                 cursor = conn.execute(
                     "INSERT INTO watchlist (user_id, ticker, instrument_type, note, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1419,6 +1499,9 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT count(*) FROM waitlist").fetchone()[0] >= 10000:
+                raise OverflowError
             cursor = conn.execute(
                 "INSERT INTO waitlist (email, created_at) VALUES (?, ?)",
                 (email, now),

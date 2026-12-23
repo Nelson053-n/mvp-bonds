@@ -1,5 +1,8 @@
 """Portfolios mixin: CRUD, sharing, snapshots, item-counts/risk, merge/move."""
 import logging
+from app.config import settings
+from app.exceptions import ValidationError
+from app.services.storage.users import _pro_active
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -8,11 +11,17 @@ _UNSET: Any = object()  # sentinel for "not provided" in update_portfolio
 
 
 class PortfoliosMixin:
-    def create_portfolio(self, user_id: int, name: str) -> int:
+    def create_portfolio(self, user_id: int, name: str, *, enforce_limit: bool = False) -> int:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            if enforce_limit:
+                conn.execute("BEGIN IMMEDIATE")
+                flags = conn.execute("SELECT is_pro,pro_until FROM users WHERE id=?", (user_id,)).fetchone()
+                limit = settings.max_portfolios_per_user if flags and _pro_active(*flags) else settings.free_max_portfolios
+                if conn.execute("SELECT count(*) FROM portfolios WHERE user_id=?", (user_id,)).fetchone()[0] >= limit:
+                    raise ValidationError("Достигнут лимит портфелей")
             cursor = conn.execute(
                 "INSERT INTO portfolios (user_id, name, created_at) VALUES (?, ?, ?)",
                 (user_id, name, now),
@@ -180,6 +189,7 @@ class PortfoliosMixin:
         self.assert_legacy_position_write(from_portfolio_id)
         self.assert_legacy_position_write(to_portfolio_id)
         with self._connect() as conn:
+            self.check_item_capacity(conn, to_portfolio_id)
             cursor = conn.execute(
                 "UPDATE portfolio_items SET portfolio_id = ? WHERE id = ? AND portfolio_id = ?",
                 (to_portfolio_id, item_id, from_portfolio_id),
@@ -286,6 +296,10 @@ class PortfoliosMixin:
         self.assert_legacy_position_write(source_id)
         self.assert_legacy_position_write(target_id)
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            incoming = conn.execute("SELECT count(*) FROM portfolio_items WHERE portfolio_id=? AND deleted_at IS NULL",
+                                    (source_id,)).fetchone()[0]
+            self.check_item_capacity(conn, target_id, incoming)
             cursor = conn.execute(
                 "UPDATE portfolio_items SET portfolio_id = ? WHERE portfolio_id = ?",
                 (target_id, source_id),

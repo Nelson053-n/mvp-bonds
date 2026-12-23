@@ -1,5 +1,7 @@
 """PDF report generation for portfolios."""
 import io
+import asyncio
+from fastapi.concurrency import run_in_threadpool
 import os
 from datetime import date
 from typing import Literal
@@ -11,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from app.api.deps import get_current_user, get_portfolio_or_403
 from app.services.portfolio_service import portfolio_service
 
+_pdf_slots = asyncio.Semaphore(2)
 router = APIRouter(tags=["reports"])
 
 Lang = Literal["ru", "en"]
@@ -121,16 +124,20 @@ async def export_portfolio_pdf(
 ) -> StreamingResponse:
     """Export portfolio as PDF report."""
     portfolio = await get_portfolio_or_403(portfolio_id, current_user)
-    rows = await portfolio_service.get_table(portfolio_id)
-
     from app.services.storage_service import storage_service
+    if not storage_service.check_rate_limit(f"pdf:{current_user['sub']}", 60, 6):
+        raise HTTPException(429, "Повторите через минуту")
+    rows = await portfolio_service.get_table(portfolio_id)
     accounting = None
     if storage_service.accounting_enabled(portfolio_id):
         from app.services.accounting_service import summarize
         accounting = summarize(storage_service.get_account_operations(portfolio_id), rows)
         if accounting['result'] is None:
             raise HTTPException(409, 'Для отчёта дождитесь актуальных котировок')
-    pdf_bytes = _generate_pdf(portfolio["name"], rows, lang, accounting)
+    if _pdf_slots.locked():
+        raise HTTPException(429, "Формирование отчётов занято")
+    async with _pdf_slots:
+        pdf_bytes = await run_in_threadpool(_generate_pdf, portfolio["name"], rows, lang, accounting)
 
     today = date.today().isoformat()
     filename = f"portfolio_{portfolio_id}_{today}.pdf"

@@ -32,14 +32,22 @@ _OPENAI_FAILURES = (
 
 class LLMService:
     def __init__(self) -> None:
+        import asyncio
         self.mode = settings.llm_mode.lower()
+        self._slots = asyncio.Semaphore(4)
+
+    def _allow_background_call(self) -> bool:
+        from app.services.storage_service import storage_service
+        return (self.real_ai_available and not self._slots.locked()
+                and storage_service.check_rate_limit("ai-enrichment", 3600, 120))
 
     async def validate_instrument(
         self, payload: AddInstrumentInput
     ) -> ValidationResponse:
-        if self.mode == "openai" and settings.openai_api_key:
+        if self._allow_background_call():
             try:
-                return await self._openai_validate(payload)
+                async with self._slots:
+                    return await self._openai_validate(payload)
             except _OPENAI_FAILURES as exc:
                 logger.warning(
                     "OpenAI validation failed, falling back to stub: %s", exc
@@ -47,9 +55,10 @@ class LLMService:
         return self._stub_validate(payload)
 
     async def generate_comment(self, payload: InstrumentMetrics) -> str:
-        if self.mode == "openai" and settings.openai_api_key:
+        if self._allow_background_call():
             try:
-                return await self._openai_comment(payload)
+                async with self._slots:
+                    return await self._openai_comment(payload)
             except _OPENAI_FAILURES as exc:
                 logger.warning(
                     "OpenAI comment failed, falling back to stub: %s", exc

@@ -6,6 +6,7 @@ cached in-memory for _PAGE_TTL seconds and served with public Cache-Control,
 so crawler traffic never hammers MOEX/SmartLab.
 """
 import asyncio
+from collections import deque
 import json
 import logging
 import math
@@ -49,6 +50,8 @@ _PAGE_CACHE_MAX = 800
 _PAGE_STALE_TTL = 6 * 3600
 _page_cache: dict[str, tuple[str, float]] = {}
 _page_locks: dict[str, asyncio.Lock] = {}
+_page_slots = asyncio.Semaphore(6)
+_catalog_fallbacks: deque[float] = deque()
 _notfound_cache: dict[str, float] = {}
 _catalog_cache: tuple[str, float] | None = None
 _sitemap_cache: tuple[str, float] | None = None
@@ -721,14 +724,27 @@ async def _build_bond_page(secid: str) -> str | None:
     None means "no such bond" (настоящий 404). Сбой upstream поднимает
     _BondUpstreamError, чтобы вызывающий ответил 503, а не ложным 404.
     """
+    all_bonds = await _catalog_bonds()
+    me = next((b for b in all_bonds if b["ticker"] == secid), None)
+    # Missing boards cannot establish a 404. Limit direct lookups during catalog outages.
+    complete = {"TQCB", "TQOB"}.issubset({b.get("board") for b in all_bonds})
+    if me is None and not complete:
+        now = time.monotonic()
+        while _catalog_fallbacks and _catalog_fallbacks[0] <= now - 60:
+            _catalog_fallbacks.popleft()
+        if len(_catalog_fallbacks) >= 12:
+            raise _BondUpstreamError(secid)
+        _catalog_fallbacks.append(now)
     try:
+        if me is None and complete:
+            raise PriceNotFoundError(secid, "облигация")
         snapshot = await moex_service.get_bond_snapshot(secid, rating_optional=True)
     except PriceNotFoundError:
         # Бумаги на торговом эндпоинте нет: погашена, внебиржевая или снята
         # с торгов. Это настоящий 404; negative-кэш защищает MOEX от мусорных
         # обходов ботами.
         if len(_notfound_cache) > 2000:
-            _notfound_cache.clear()
+            _notfound_cache.pop(next(iter(_notfound_cache)))
         _notfound_cache[secid] = time.time()
         return None
     except Exception as exc:
@@ -737,8 +753,6 @@ async def _build_bond_page(secid: str) -> str | None:
         logger.warning("bond_page: upstream failed for %s: %s", secid, exc)
         raise _BondUpstreamError(secid) from exc
 
-    all_bonds = await _catalog_bonds()
-    me = next((b for b in all_bonds if b["ticker"] == secid), None)
     board = me["board"] if me else None
     my_yield = (me or {}).get("market_yield") or snapshot.market_yield or 0
     pool = [b for b in all_bonds if b["ticker"] != secid and (board is None or b["board"] == board)]
@@ -784,7 +798,10 @@ async def bond_page(secid: str) -> HTMLResponse:
             fresh = _page_cache.get(secid)
             if fresh and time.time() - fresh[1] < _PAGE_TTL:
                 return HTMLResponse(fresh[0], headers=_PUBLIC_CACHE)
-            html = await _build_bond_page(secid)
+            if _page_slots.locked():
+                raise _BondUpstreamError(secid)
+            async with _page_slots:
+                html = await _build_bond_page(secid)
     except _BondUpstreamError:
         # MOEX недоступен: это НЕ «бумаги нет». Не засоряем negative-кэш и не
         # отдаём 404; недавняя копия честнее ошибки, иначе 503 без кэша.

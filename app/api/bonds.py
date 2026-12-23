@@ -329,6 +329,9 @@ async def search_bonds(
     return results
 
 
+_suggest_slot = asyncio.Lock()
+
+
 @router.get("/suggest")
 async def suggest_portfolio(
     amount: float = Query(..., ge=10_000, le=100_000_000),
@@ -336,6 +339,13 @@ async def suggest_portfolio(
     risk: str = Query(..., pattern="^(ultra_low|low|moderate|elevated|high)$"),
     _user: dict | None = Depends(get_optional_user),
 ) -> dict:
+    if _suggest_slot.locked():
+        raise HTTPException(429, "Подбор уже выполняется, повторите позже")
+    async with _suggest_slot:
+        return await _suggest(amount, yield_target, risk)
+
+
+async def _suggest(amount: float, yield_target: float, risk: str) -> dict:
     all_bonds = await _get_bonds_cached()
     if not all_bonds:
         raise HTTPException(502, "Не удалось загрузить данные с MOEX")
@@ -397,9 +407,9 @@ async def suggest_portfolio(
             rating = _rating_from_listlevel(bond.get("listlevel"))
         return {**bond, "rating": rating}
 
-    rated: list[dict] = list(
-        await asyncio.gather(*[_fetch_rating(b) for b in candidates])
-    )
+    rated = []
+    for offset in range(0, len(candidates), 4):
+        rated.extend(await asyncio.gather(*[_fetch_rating(b) for b in candidates[offset:offset+4]]))
 
     # Step 5: hard floor — drop bonds with known rating below BB+
     rated = [b for b in rated if not _rating_below_floor(b.get("rating"))]

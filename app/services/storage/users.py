@@ -209,6 +209,7 @@ class UsersMixin:
         автоматического снятия подписки, где баннер как раз нужен показать.
         """
         with self._connect() as conn:
+            conn.execute("DELETE FROM tg_link_nonces WHERE user_id=?", (user_id,))
             if tg_chat_id:
                 cursor = conn.execute(
                     "UPDATE users SET tg_chat_id = ?, tg_chat_id_reset = 0 WHERE id = ?",

@@ -77,9 +77,22 @@ def _html_to_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_MAX_MAIL_BYTES = 5 * 1024 * 1024
+
+
 def parse_message(raw: bytes) -> dict:
     """Письмо → поля для mail_messages."""
+    if len(raw) > _MAX_MAIL_BYTES or raw.count(b"\n--") > 256:
+        raise ValueError("Message exceeds limits")
     msg = message_from_bytes(raw, policy=policy.default)
+    stack = [(msg, 0)]
+    count = 0
+    while stack:
+        node, depth = stack.pop()
+        count += 1
+        if depth > 16 or count > 128:
+            raise ValueError("MIME structure exceeds limits")
+        stack.extend((child, depth + 1) for child in node.iter_parts())
     part = msg.get_body(preferencelist=("plain", "html"))
     body = ""
     if part is not None:
@@ -88,7 +101,7 @@ def parse_message(raw: bytes) -> dict:
         except Exception:
             body = ""
         if part.get_content_type() == "text/html":
-            body = _html_to_text(body)
+            body = _html_to_text(body[:_BODY_LIMIT * 4])
     names = [a.get_filename() or "без имени" for a in msg.iter_attachments()]
     if names:
         body += "\n\n[Вложения не отображаются: " + ", ".join(names) + "]"
@@ -140,13 +153,27 @@ def _sync_sync(acc: Account) -> int:
         if last_uid == 0:
             new = new[-_FIRST_SYNC_LIMIT:]
         for uid in new[:_BATCH_LIMIT]:
-            typ, parts = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
-            raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
-            if raw:
+            typ, meta = imap.uid("FETCH", str(uid), "(RFC822.SIZE)")
+            size = re.search(rb"RFC822\.SIZE (\d+)", b" ".join(x for x in meta if isinstance(x, bytes)))
+            if typ != "OK" or not size:
+                break
+            try:
+                if int(size[1]) > _MAX_MAIL_BYTES:
+                    raise ValueError("Message exceeds limits")
+                typ, parts = imap.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{_MAX_MAIL_BYTES + 1}>)")
+                raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+                if typ != "OK" or not raw or len(raw) != int(size[1]):
+                    break
                 m = parse_message(raw)
-                if storage_service.add_mail("in", m.pop("msg_id") or f"imap-{uid}", mailbox=acc.key, **{
+            except (ValueError, RecursionError, LookupError, TypeError, OverflowError):
+                logger.warning("Oversized or invalid mail uid=%d", uid)
+                m = dict(msg_id=f"limited-{acc.key}-{validity}-{uid}", from_addr="", to_addr="",
+                         subject="Откройте письмо в почтовом ящике",
+                         body=f"Письмо UID {uid} превышает лимиты обработки. Оригинал сохранён на сервере.",
+                         date=datetime.now(timezone.utc).isoformat(), cc="", in_reply_to="")
+            if storage_service.add_mail("in", m.pop("msg_id") or f"imap-{uid}", mailbox=acc.key, **{
                         k: m[k] for k in ("from_addr", "to_addr", "subject", "body", "date", "cc", "in_reply_to")}):
-                    added += 1
+                added += 1
             last_uid = uid
             storage_service.set_setting(key_uid, str(last_uid))
     finally:

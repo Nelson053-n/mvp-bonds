@@ -70,6 +70,8 @@ async def billing_create(
         raise HTTPException(status_code=503, detail="Оплата временно недоступна")
     if payload.plan not in yookassa_service.PLANS:
         raise HTTPException(status_code=400, detail="Неизвестный тариф")
+    if not storage_service.check_rate_limit(f"pro-buy:{current_user['sub']}", 3600, 10) or not storage_service.check_rate_limit("pro-buy-global", 60, 30):
+        raise HTTPException(429, "Слишком много запросов на оплату")
     result = await yookassa_service.create_payment(
         current_user["sub"], payload.plan, idempotence_key=str(uuid.uuid4())
     )

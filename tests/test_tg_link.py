@@ -40,7 +40,7 @@ def _start(text: str, chat_id: int = 555, chat_type: str = "private") -> dict:
 
 
 async def _link(client, auth_headers) -> str:
-    r = await client.post("/auth/me/telegram/link", headers=auth_headers)
+    r = await client.post("/auth/me/telegram/link", json={"current_password":"fixture"}, headers=auth_headers)
     assert r.status_code == 200, r.text
     url = r.json()["url"]
     assert url.startswith("https://t.me/bondinfoai_bot?start=link_")
@@ -88,14 +88,14 @@ async def test_new_link_invalidates_previous(client, auth_headers) -> None:
 
 
 async def test_link_rate_limited(client, auth_headers) -> None:
-    codes = [(await client.post("/auth/me/telegram/link", headers=auth_headers)).status_code
+    codes = [(await client.post("/auth/me/telegram/link", json={"current_password":"fixture"}, headers=auth_headers)).status_code
              for _ in range(11)]
     assert codes[:10] == [200] * 10 and codes[10] == 429
 
 
 async def test_unlink_allowed(client, auth_headers) -> None:
     storage_service.update_user_tg_chat_id(1, "777")
-    r = await client.post("/auth/me/telegram", json={"tg_chat_id": ""}, headers=auth_headers)
+    r = await client.post("/auth/me/telegram", json={"current_password":"fixture", "tg_chat_id": ""}, headers=auth_headers)
     assert r.status_code == 204
     assert storage_service.get_user_by_id(1)["tg_chat_id"] is None
 
@@ -146,3 +146,8 @@ async def test_failed_link_attempts_are_logged_without_nonce(caplog) -> None:
     assert any("tg_link_failed: reason=expired_or_used chat_id=901" in m for m in msgs)
     assert any("tg_link_failed: reason=not_private chat_id=902" in m for m in msgs)
     assert not any("SECRETNONCE" in m for m in msgs)
+
+@pytest.fixture(autouse=True)
+def recovery_password(monkeypatch):
+    from app.services.auth_service import auth_service
+    monkeypatch.setattr(auth_service, "verify_password", lambda uid, password: password == "fixture")

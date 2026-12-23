@@ -1,10 +1,21 @@
 """Portfolio items mixin: CRUD for portfolio_items + rating history."""
 import logging
+from app.config import settings
+from app.exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
 
 
 class ItemsMixin:
+    @staticmethod
+    def check_item_capacity(conn, portfolio_id: int, incoming: int = 1) -> None:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        count = conn.execute("SELECT count(*) FROM portfolio_items WHERE portfolio_id=? AND deleted_at IS NULL",
+                             (portfolio_id,)).fetchone()[0]
+        if count + incoming > settings.max_items_per_portfolio:
+            raise ValidationError("Достигнут лимит бумаг в портфеле")
+
     def add_item(
         self,
         ticker: str,
@@ -23,6 +34,7 @@ class ItemsMixin:
     ) -> int:
         self.assert_legacy_position_write(portfolio_id)
         with self._connect() as conn:
+            self.check_item_capacity(conn, portfolio_id)
             cursor = conn.execute(
                 """
                 INSERT INTO portfolio_items (
@@ -372,6 +384,7 @@ class ItemsMixin:
         """Restore a soft-deleted item."""
         self.assert_legacy_position_write(portfolio_id)
         with self._connect() as conn:
+            self.check_item_capacity(conn, portfolio_id)
             cursor = conn.execute(
                 "UPDATE portfolio_items SET deleted_at = NULL WHERE id = ? AND portfolio_id = ? AND deleted_at IS NOT NULL",
                 (item_id, portfolio_id),

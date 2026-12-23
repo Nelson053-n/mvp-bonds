@@ -333,7 +333,8 @@ async def import_csv(
     except UnicodeDecodeError:
         text = content.decode("cp1251")
 
-    reader = csv.DictReader(io.StringIO(text))
+    from app.services.csv_import import bounded_rows
+    reader = bounded_rows(text, current_user["sub"])
     required = {"ticker", "instrument_type", "quantity", "purchase_price"}
 
     added = 0
@@ -357,7 +358,7 @@ async def import_csv(
         try:
             quantity = float(row["quantity"])
             purchase_price = float(row["purchase_price"])
-        except ValueError:
+        except (ValueError, TypeError):
             errors.append(f"Строка {i}: неверные числовые значения")
             continue
 
@@ -402,7 +403,7 @@ async def import_csv(
     if added > 0:
         cache_service.invalidate(portfolio_id)
 
-    return {"added": added, "errors": len(errors), "error_details": errors}
+    return {"added": added, "errors": len(errors), "error_details": [e[:200] for e in errors[:30]]}
 
 
 # ── Price alerts ─────────────────────────────────────────────────────────────

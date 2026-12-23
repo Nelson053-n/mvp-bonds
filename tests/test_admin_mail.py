@@ -53,7 +53,10 @@ class FakeImap:
     def uid(self, cmd, *args):
         if cmd == "SEARCH":
             return "OK", [b" ".join(str(u).encode() for u in self.mails)]
-        uid = int(args[0]); FakeImap.fetched.append(uid)
+        uid = int(args[0])
+        if args[1] == "(RFC822.SIZE)":
+            return "OK", [f"1 (RFC822.SIZE {len(self.mails[uid])})".encode()]
+        FakeImap.fetched.append(uid)
         assert "PEEK" in args[1]  # не помечаем письма прочитанными на сервере
         return "OK", [(b"1 (BODY[] {1}", self.mails[uid]), b")"]
     def logout(self): ...
@@ -249,3 +252,11 @@ def test_ui_has_back_delete_and_answered_marker() -> None:
     assert re.search(r"delBtn\.onclick = \(ev\) => \{ ev\.stopPropagation\(\); adminMailDelete\(m\.id, dir\)", js)
     assert "↩ Отвечено" in js and "Нажмите на письмо, чтобы открыть" in html
     assert 'id="adm-mail-in-list"' in html and 'id="adm-mail-out-list"' in html
+
+
+async def test_large_message_kept_on_server_and_next_imported(imap, monkeypatch):
+    monkeypatch.setattr(mail_client, '_MAX_MAIL_BYTES', 4096)
+    imap.mails = {5: b'x' * 4097, 6: _raw(mid='<next@example.test>')}
+    assert await mail_client.sync_inbox() == 2
+    assert imap.fetched == [6]
+    assert await mail_client.sync_inbox() == 0
