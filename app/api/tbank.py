@@ -15,7 +15,7 @@ from app.services.moex_service import moex_service
 from app.services.storage_service import storage_service
 from app.services.tbank_service import TBankError, TBankService
 from app.services.tbank_sync_service import (
-    do_sync_one, parse_pending_removal, sync_error_text, sync_status_message,
+    COUPON_WARNINGS, do_sync_one, parse_pending_removal, sync_error_text, sync_status_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -279,6 +279,8 @@ async def tbank_sync_enable(
         "added": result.get("added", 0),
         "updated": result.get("updated", 0),
         "removed_candidates": result.get("removed_candidates", []),
+        "coupon_status": result.get("coupon_status"),
+        "coupon_warning": COUPON_WARNINGS.get(result.get("coupon_status")),
         "sync_error": sync_error,
     }
 
@@ -298,6 +300,8 @@ async def tbank_sync_status(
 
     pending_removal = parse_pending_removal(cfg.get("last_sync_error"))
     last_error = sync_error_text(cfg["last_sync_error"])
+    check = storage_service.coupon_check_status(portfolio_id)
+    warning = COUPON_WARNINGS.get(check["status"]) if check else None
 
     cash: list[dict] = []
     raw_cash = cfg.get("cash_balance")
@@ -328,6 +332,8 @@ async def tbank_sync_status(
         "account_id": cfg["tbank_account_id"],
         "bonds_only": cfg["bonds_only"],
         "last_sync_at": cfg["last_sync_at"],
+        "coupon_check": check,
+        "coupon_warning": warning,
         "last_sync_error": last_error,
         "pending_removal": pending_removal,
         "cash": cash,
@@ -388,6 +394,8 @@ async def tbank_sync_now(
     return {
         "ok": not result.get("sync_error") and not result.get("skipped"),
         "errors": result.get("errors", []),
+        "coupon_status": result.get("coupon_status"),
+        "coupon_warning": COUPON_WARNINGS.get(result.get("coupon_status")),
         "sync_error": result.get("sync_error"),
         "removed": result.get("removed", 0),
         "last_sync_at": cfg["last_sync_at"] if cfg else None,

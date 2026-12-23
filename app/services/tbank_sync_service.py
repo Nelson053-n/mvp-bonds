@@ -86,6 +86,40 @@ async def _notify_sync_failed(portfolio_id: int, auth_error: bool) -> None:
         logger.exception("sync_portfolio %d: не удалось отправить уведомление об ошибке", portfolio_id)
 
 
+COUPON_WARNINGS = {
+    "duplicate": "Т-Банк повторил операцию выплаты купона",
+    "possible_duplicate": "Возможный дубль купона. Проверьте выплаты в Т-Банке",
+    "conflict": "Данные ранее учтённого купона изменились в Т-Банке",
+    "mismatch": "Журнал купонов расходится с операциями Т-Банка",
+    "projection": "Сумма купонов в портфеле расходится с журналом",
+    "unavailable": "Не удалось завершить сверку купонов с Т-Банком",
+}
+
+
+async def _check_coupons(pid, account, result, now):
+    check = result.pop("_coupon_check", None)
+    try:
+        status, notify = storage_service.reconcile_coupons(pid, account, check, now)
+    except Exception:
+        logger.warning("Coupon reconciliation unavailable for portfolio_id=%d", pid)
+        status, notify = "unavailable", False
+    result["coupon_status"] = status
+    if not notify:
+        return
+    try:
+        portfolio = storage_service.get_portfolio(pid)
+        owner = storage_service.get_user_by_id(portfolio["user_id"]) if portfolio else None
+        chat = (owner or {}).get("tg_chat_id")
+        token = storage_service.get_setting("tg_bot_token", "") if chat else None
+        if token:
+            name = escape(str(portfolio.get("name") or ""))
+            text = f"⚠️ BondAI · «{name}» — {COUPON_WARNINGS[status]}."
+            if await notification_service.send_telegram(token, str(chat), text):
+                storage_service.mark_coupon_check_sent(pid, account, now)
+    except Exception:
+        logger.warning("Coupon notification failed for portfolio_id=%d", pid)
+
+
 async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
     """Decrypt token, run sync, update status in DB.
 
@@ -114,6 +148,7 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
 
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        await _check_coupons(portfolio_id, cfg["tbank_account_id"], result, now_iso)
         error = None
         if result.get("errors"):
             error = "Синхронизация не завершена. Проверьте " + ", ".join(result["errors"])
