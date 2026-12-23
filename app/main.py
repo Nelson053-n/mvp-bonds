@@ -888,7 +888,6 @@ async def sitemap_xml():
         ) +
         "  <url>\n"
         "    <loc>https://bondai.ru/bond</loc>\n"
-        "    <lastmod>2026-06-14</lastmod>\n"
         "    <changefreq>daily</changefreq>\n"
         "    <priority>0.8</priority>\n"
         "  </url>\n"

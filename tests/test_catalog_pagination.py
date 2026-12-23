@@ -5,6 +5,7 @@
 сервере, поэтому работают по всему набору выпусков, а не по видимой странице,
 и остаются рабочими без JavaScript (обычные ссылки и GET-форма).
 """
+import json
 import re
 from datetime import date, timedelta
 
@@ -82,7 +83,7 @@ async def test_pages_do_not_repeat_rows(client):
     assert not set(first) & set(second)
     assert not set(second) & set(third)
     assert len(set(first) | set(second) | set(third)) == TOTAL
-    assert "/bond?page=1" in (await client.get("/bond?page=2")).text or True
+    assert 'href="/bond?page=1"' not in (await client.get("/bond?page=2")).text
 
 
 async def test_page_two_has_prev_and_next_links(client):
@@ -93,9 +94,28 @@ async def test_page_two_has_prev_and_next_links(client):
     assert "страница 2" in html.split("<title>")[1].split("</title>")[0]
 
 
+async def test_clean_pagination_remains_indexable_after_filter_requests(client):
+    for q in ("board=TQOB", "sort=yield", "map=1", "strat=hy", "q=B00", "ymin=0", "ymax=18"):
+        r = await client.get("/bond?" + q)
+        assert r.status_code == 200
+        assert r.text.count('<meta name="robots" content="noindex, follow">') == 1
+        assert 'rel="canonical"' not in r.text
+    for query, expected in (("", ""), ("?page=1", ""), ("?page=2", "?page=2"),
+                            ("?page=3&utm_source=test", "?page=3")):
+        r = await client.get("/bond" + query)
+        url = "https://bondai.ru/bond" + expected
+        assert r.status_code == 200 and "noindex" not in r.headers.get("x-robots-tag", "").lower()
+        assert '<meta name="robots" content="index, follow">' in r.text
+        assert r.text.count('rel="canonical"') == 1
+        assert f'<link rel="canonical" href="{url}">' in r.text
+        blocks = re.findall(r'<script type="application/ld\+json">(.*?)</script>', r.text, re.S)
+        assert [b["url"] for b in map(json.loads, blocks) if b["@type"] == "CollectionPage"] == [url]
+
+
 async def test_out_of_range_page_is_404_not_endless(client):
     r = await client.get("/bond?page=999")
     assert r.status_code == 404
+    assert 'rel="canonical"' not in r.text and 'name="robots"' not in r.text
     assert "не найдена" in r.text
     assert r.headers["cache-control"] == "no-store"
 

@@ -819,7 +819,9 @@ async def ofz_urls() -> list:
 @router.api_route("/sitemap-ofz.xml", methods=["GET", "HEAD"])
 async def sitemap_ofz() -> Response:
     urls = await ofz_urls()
-    lastmod = await asyncio.to_thread(storage_service.get_ofz_last_date) if urls else None
+    if not urls:
+        return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "300"})
+    lastmod = await asyncio.to_thread(storage_service.get_ofz_last_date)
     lm = f"<lastmod>{e(lastmod)}</lastmod>" if lastmod else ""
     entries = "".join(
         f"  <url><loc>{e(u)}</loc>{lm}<changefreq>daily</changefreq><priority>0.6</priority></url>\n"

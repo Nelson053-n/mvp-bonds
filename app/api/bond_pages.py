@@ -358,7 +358,7 @@ def _register_href(secid: str) -> str:
 def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: list[dict],
                 body: str, og_type: str = "website",
                 register_href: str = "/app?auth=register", alternate: str = "",
-                prev_url: str = "", next_url: str = "") -> str:
+                prev_url: str = "", next_url: str = "", *, noindex: bool = False) -> str:
     # <-escape "<" so data can never break out of the <script> block (XSS via JSON-LD)
     jsonld = "\n".join(
         '<script type="application/ld+json">'
@@ -367,6 +367,13 @@ def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: lis
         for b in jsonld_blocks
     )
     alternate_link = f'<link rel="alternate" type="application/json" href="{e(alternate)}">' if alternate else ""
+    # Do not point error responses at a healthy URL. Keep catalog filters
+    # out of search even if the HTML template or its whitespace changes.
+    robots = "noindex, follow" if noindex else "index, follow"
+    robots_meta = f'<meta name="robots" content="{robots}">' if canonical or noindex else ""
+    canonical_link = (f'<link rel="canonical" href="{e(canonical)}">'
+                      if canonical and not noindex else "")
+    og_url = f'<meta property="og:url" content="{e(canonical)}">' if canonical else ""
     pager_links = "".join([
         f'<link rel="prev" href="{e(prev_url)}">' if prev_url else "",
         f'<link rel="next" href="{e(next_url)}">' if next_url else "",
@@ -379,12 +386,12 @@ def _page_shell(title: str, description: str, canonical: str, jsonld_blocks: lis
 <script>(function(){{try{{if((localStorage.getItem('mvp_theme')||localStorage.getItem('bondai_theme'))==='light')document.documentElement.setAttribute('data-theme','light');}}catch(e){{}}}})();</script>
 <title>{e(title)}</title>
 <meta name="description" content="{e(description)}">
-<meta name="robots" content="index, follow">
-<link rel="canonical" href="{e(canonical)}">
+{robots_meta}
+{canonical_link}
 {alternate_link}
 {pager_links}
 <meta property="og:type" content="{og_type}">
-<meta property="og:url" content="{e(canonical)}">
+{og_url}
 <meta property="og:title" content="{e(title)}">
 <meta property="og:description" content="{e(description)}">
 <meta property="og:image" content="{_OG_IMAGE}">
@@ -813,7 +820,7 @@ def _render_404() -> HTMLResponse:
 """
     html = _page_shell("Облигация не найдена | Bond AI",
                        "Облигация не найдена или не торгуется на MOEX.",
-                       _BASE_URL + "/bond", [], body)
+                       "", [], body)
     return HTMLResponse(html, status_code=404, headers={"Cache-Control": "no-store"})
 
 
@@ -826,7 +833,7 @@ def _render_503() -> HTMLResponse:
 """
     html = _page_shell("Мосбиржа временно недоступна | Bond AI",
                        "Временный сбой получения данных с MOEX.",
-                       _BASE_URL + "/bond", [], body)
+                       "", [], body)
     return HTMLResponse(html, status_code=503,
                         headers={"Cache-Control": "no-store", "Retry-After": "60"})
 
@@ -853,7 +860,7 @@ def error_page_html(icon: str, heading: str, message: str,
         + "<h1>" + heading + "</h1><p>" + message + "</p>"
         + '<a href="' + cta_href + '" class="btn btn-primary">' + cta_label + "</a></div>"
     )
-    return _page_shell(title, message, _BASE_URL + "/", [], body)
+    return _page_shell(title, message, "", [], body)
 
 
 # ── Catalog ──────────────────────────────────────────────────────────────────
@@ -1698,27 +1705,29 @@ async def bonds_catalog(request: Request) -> HTMLResponse:
 </div>
 {_MAP_JS if show_map else ''}
 """
+    canonical = _BASE_URL + _catalog_url(state, page=page)
+    noindex = bool(
+        state["q"] or state["sort"] or state["board"] != "all" or state["strat"]
+        or state["ymin"] is not None or state["ymax"] is not None
+        or request.query_params.get("map") == "1"
+    )
     jsonld = [{
         "@context": "https://schema.org",
         "@type": "CollectionPage",
         "name": "Облигации Московской биржи: каталог и карта доходности",
-        "url": _BASE_URL + "/bond",
+        "url": canonical,
         "description": "Каталог торгуемых облигаций MOEX с картой доходности: ОФЗ, корпоративные и валютные выпуски — цены, доходность к погашению по дюрации, купоны и даты погашения.",
         "inLanguage": "ru",
     }]
     page_suffix = f" — страница {page}" if page > 1 else ""
-    canonical = _BASE_URL + _catalog_url(state, page=page)
     html = _page_shell(
         f"Облигации MOEX: каталог и карта доходности{page_suffix} | Bond AI",
         f"Карта доходности облигаций (ОФЗ, корпоративные, валютные) и каталог из {len(bonds)} выпусков Московской биржи: цены, доходность к погашению (YTM) по дюрации, купоны, оферты и рейтинги.",
         canonical, jsonld, body, alternate="/api/public/v1/bonds",
         prev_url=_BASE_URL + _catalog_url(state, page=page - 1) if page > 1 else "",
         next_url=_BASE_URL + _catalog_url(state, page=page + 1) if page < pages else "",
+        noindex=noindex,
     )
-    if state['q'] or state['sort'] or state['board'] != 'all' or state['strat'] or any(
-            state[k] is not None for k in ('ymin', 'ymax')) or request.query_params.get('map') == '1':
-        html = html.replace('<meta name="robots" content="index, follow">',
-                            '<meta name="robots" content="noindex, follow">', 1)
     if len(_catalog_pages_cache) >= _CATALOG_CACHE_MAX:
         stale = [k for k, v in _catalog_pages_cache.items() if now - v[1] >= _CATALOG_TTL]
         for k in stale or list(_catalog_pages_cache):
@@ -1764,7 +1773,10 @@ async def sitemap_bonds() -> Response:
                         headers=_PUBLIC_CACHE)
 
     bonds = await _catalog_bonds()
-    urls = [f"{_BASE_URL}/bond"] + [f"{_BASE_URL}/bond/{b['ticker']}" for b in bonds]
+    if not bonds:
+        return Response(status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "60"})
+    # /bond is already listed in /sitemap.xml.
+    urls = [f"{_BASE_URL}/bond/{b['ticker']}" for b in bonds]
     entries = "".join(
         f"  <url><loc>{e(u)}</loc><changefreq>daily</changefreq><priority>0.6</priority></url>\n"
         for u in urls
@@ -1775,6 +1787,5 @@ async def sitemap_bonds() -> Response:
         f"{entries}"
         "</urlset>\n"
     )
-    if bonds:
-        _sitemap_cache = (xml, now)
+    _sitemap_cache = (xml, now)
     return Response(xml, media_type="application/xml", headers=_PUBLIC_CACHE)

@@ -425,9 +425,19 @@ async def test_sitemap_bonds(client):
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("application/xml")
     body = resp.text
-    assert "https://bondai.ru/bond</loc>" in body
+    assert "https://bondai.ru/bond</loc>" not in body
     assert "https://bondai.ru/bond/SU26238RMFS4</loc>" in body
-    assert body.count("<url>") == 1 + len(_FAKE_BONDS)
+    assert body.count("<url>") == len(_FAKE_BONDS)
+
+
+async def test_sitemap_failure_not_cached(client, monkeypatch):
+    async def unavailable():
+        return []
+
+    monkeypatch.setattr(bond_pages, "_catalog_bonds", unavailable)
+    r = await client.get("/sitemap-bonds.xml")
+    assert r.status_code == 503 and r.headers["cache-control"] == "no-store"
+    assert r.headers["retry-after"] == "60" and bond_pages._sitemap_cache is None
 
 
 async def test_robots_and_sitemap_reference_bonds(client):
@@ -435,6 +445,8 @@ async def test_robots_and_sitemap_reference_bonds(client):
     assert "Sitemap: https://bondai.ru/sitemap-bonds.xml" in robots
     sitemap = (await client.get("/sitemap.xml")).text
     assert "https://bondai.ru/bond</loc>" in sitemap
+    section = sitemap.split("https://bondai.ru/bond</loc>", 1)[1].split("</url>", 1)[0]
+    assert "<lastmod>" not in section
 
 
 async def test_public_previous_close_is_shared_without_rating_proxy(client, monkeypatch):

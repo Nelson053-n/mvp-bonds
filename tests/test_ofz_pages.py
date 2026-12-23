@@ -427,6 +427,16 @@ async def test_hub(client, env):
     assert html.count('<div class="tbl-wrap"><table') == 1
 
 
+async def test_missing_selection_does_not_publish_empty_sitemap(client, monkeypatch):
+    async def unavailable():
+        return []
+
+    monkeypatch.setattr(ofz_pages, "_selection", unavailable)
+    r = await client.get("/sitemap-ofz.xml")
+    assert r.status_code == 503 and r.headers["cache-control"] == "no-store"
+    assert r.headers["retry-after"] == "300"
+
+
 async def test_sitemap_ofz(client):
     r = await client.get("/sitemap-ofz.xml")
     assert r.status_code == 200 and "xml" in r.headers["content-type"]
