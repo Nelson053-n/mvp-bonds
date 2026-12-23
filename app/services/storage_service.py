@@ -4,6 +4,7 @@ import sqlite3
 from pathlib import Path
 
 from app.config import settings
+from app.services.storage.coupon_journal import CouponJournalMixin
 from app.services.storage.items import ItemsMixin
 from app.services.storage.mail import MailMixin
 from app.services.storage.ofz import OfzMixin
@@ -14,7 +15,7 @@ from app.services.storage.accounting import AccountingMixin
 logger = logging.getLogger(__name__)
 
 
-class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, PortfoliosMixin, UsersMixin):
+class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin, OfzMixin, PortfoliosMixin, UsersMixin):
     def __init__(self) -> None:
         self.db_path = Path(settings.sqlite_db_path)
         self._ensure_db()
@@ -134,7 +135,7 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 19
+    SCHEMA_VERSION = 20
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -188,6 +189,7 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             (17, self._migration_v17),
             (18, self._migration_v18),
             (19, self._migration_v19),
+            (20, self._migration_v20),
         ]
 
         for version, migrate in migrations:
@@ -198,6 +200,10 @@ class StorageService(AccountingMixin, ItemsMixin, MailMixin, OfzMixin, Portfolio
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v20(self, conn: sqlite3.Connection) -> None:
+        # Legacy totals cannot be converted to broker operation IDs.
+        self._ensure_coupon_journal(conn)
 
     def _migration_v19(self, conn: sqlite3.Connection) -> None:
         conn.execute('''CREATE TABLE IF NOT EXISTS alert_archive (
