@@ -17,6 +17,8 @@ def position(ticker):
 
 
 def trade(kind, hours, qty=10, **fields):
+    if kind == "COUPON" and "payment" in fields:
+        fields["payment"].setdefault("currency", "rub")
     when = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
     return {
         "type": "OPERATION_TYPE_" + kind, "id": str(hours), "figi": "F-A",

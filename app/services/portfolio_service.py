@@ -411,6 +411,12 @@ class PortfolioService:
             observed = {r.id: (r.quantity, r.current_price if r.source == 'custom' else None) for r in cached}
             if expected != observed:
                 cache_service.invalidate(portfolio_id)
+        if cache_service.is_warm(portfolio_id) and storage_service.has_coupon_events(portfolio_id):
+            # A different worker can close/reopen a FIGI while this cache is warm.
+            # Never combine a stale open row with its newly closed receipts.
+            cached = {r.id for r in cache_service.rows(portfolio_id)}
+            if cached != {i["id"] for i in storage_service.get_items(portfolio_id)}:
+                cache_service.invalidate(portfolio_id)
         if cache_service.is_warm(portfolio_id):
             rows = cache_service.rows(portfolio_id)
             if storage_service.accounting_enabled(portfolio_id):
@@ -459,6 +465,8 @@ class PortfolioService:
 
         # Realized coupons per figi (T-Bank synced portfolios only; empty otherwise)
         coupons_map = storage_service.get_tbank_coupons(portfolio_id)
+        for figi, rub in storage_service.currency_overrides(portfolio_id).items():
+            coupons_map[figi] = {"coupons_total": rub}
 
         # Limit concurrent MOEX requests to avoid rate-limits/timeouts
         semaphore = asyncio.Semaphore(8)
@@ -747,9 +755,12 @@ class PortfolioService:
                     # цены, а не падение до нуля. Прежний loss=-(цена×кол-во)
                     # вносил фиктивный убыток в итог портфеля (у BIG, акции
                     # американской Big Lots из синка Т-Банка, — -923.58 ₽).
+                    paid = coupons_map.get(item.figi, {}).get("coupons_total")
                     return InstrumentMetrics(
                         id=item.id,
                         type=itype,
+                        realized_coupons=paid,
+                        full_profit=paid,
                         name=item.ticker,
                         ticker=item.ticker,
                         current_price=0.0,

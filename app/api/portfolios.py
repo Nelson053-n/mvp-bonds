@@ -377,7 +377,8 @@ async def get_all_table(
     total_value = sum(float(d.get("current_value") or 0) for d in items) or 1.0
     for d in items:
         d["weight"] = round(float(d.get("current_value") or 0) / total_value * 100, 2)
-    manual_result = 0.0
+    closed = sum(storage_service.closed_coupon_total(p['id']) for p in _portfolios)
+    manual_result = closed
     has_manual = False
     for p in _portfolios:
         selected = [r for r in rows if origin.get(id(r), (None,))[0] == p['id']]
@@ -391,7 +392,7 @@ async def get_all_table(
             manual_result += result
         else:
             manual_result += sum((r.full_profit if r.full_profit is not None else r.profit) for r in selected)
-    return {"items": items, 'accounting_result': manual_result if has_manual else None,
+    return {"items": items, "closed_coupons": round(closed, 2), 'accounting_result': manual_result if has_manual else None,
             'has_manual_accounting': has_manual}
 
 
@@ -583,6 +584,9 @@ async def _build_analytics_extra(rows: list, portfolio_ids: list[int]) -> dict:
             from app.services.accounting_service import replay
             positions = replay(storage_service.get_account_operations(pid))['positions']
             realized_coupons += sum(p['coupons_minor'] for p in positions.values()) / 100
+
+        else:
+            realized_coupons += storage_service.closed_coupon_total(pid)
 
     # 4) Free cash (RUB equivalent) via FX conversion, fetched concurrently.
     async def _compute_free_cash() -> float:
