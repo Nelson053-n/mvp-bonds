@@ -1154,19 +1154,26 @@
         <!-- Почта поддержки: Входящие -->
         <div class="card adm-pane" data-adm-tab="mail-in" style="margin-top:16px;" id="adm-mail-in-card">
           <div class="card-header" style="flex-wrap:wrap;gap:8px;">
-            <h2 class="card-title">Почта поддержки · Входящие</h2>
+            <h2 class="card-title" id="adm-mail-folder">Почта поддержки · Входящие</h2>
+            <button class="btn btn-secondary" id="adm-mail-switch" onclick="adminMailPage(0,true)">Архив</button>
             <div style="display:flex;gap:6px;margin-left:auto;">
               <button class="btn btn-secondary" style="height:28px;font-size:12px;padding:0 10px;" onclick="adminMailCompose('in')">Написать</button>
               <button class="btn btn-secondary" style="height:28px;font-size:12px;padding:0 10px;" onclick="adminMailLoad('in', true)" title="Проверить почту">↺</button>
             </div>
           </div>
           <div style="padding:8px 16px 0;font-size:11px;color:var(--text-muted);">Нажмите на письмо, чтобы открыть его, ответить или удалить.</div>
+          <div id="adm-mail-capacity" role="status" style="padding:8px 16px;font-size:12px;"></div>
           <div id="adm-mail-in-note" style="display:none;padding:8px 16px 0;font-size:12px;color:var(--text-muted);line-height:1.5;"></div>
           <div style="overflow-x:auto;" id="adm-mail-in-list">
             <table class="data-table" style="width:100%;font-size:12px;">
               <thead><tr><th data-sort>Дата</th><th data-sort>От кого</th><th data-sort style="text-align:left;">Тема</th><th class="no-sort"></th></tr></thead>
               <tbody id="adm-mail-in-body"></tbody>
             </table>
+          </div>
+          <div id="adm-mail-pages" hidden style="padding:8px 16px;">
+            <button class="btn btn-secondary" id="adm-mail-prev" onclick="adminMailPage(-1)">Назад</button>
+            <span id="adm-mail-page"></span>
+            <button class="btn btn-secondary" id="adm-mail-next" onclick="adminMailPage(1)">Далее</button>
           </div>
           <div id="adm-mail-in-detail" style="padding:0 16px 16px;"></div>
         </div>
@@ -1761,7 +1768,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=181"></script>
+    <script src="/static/app.js?v=182"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

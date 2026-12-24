@@ -125,6 +125,10 @@ def parse_message(raw: bytes) -> dict:
 
 def _sync_sync(acc: Account) -> int:
     """Подтянуть новые письма одного ящика; возвращает число добавленных."""
+    box = next(b for b in storage_service.mail_capacity(acc.key) if b["mailbox"] == acc.key)
+    space = box["inbox_limit"] + box["archive_limit"] - box["inbox"] - box["archive"]
+    if space <= 0:
+        return 0
     imap = imaplib.IMAP4_SSL(settings.mail_imap_host, settings.mail_imap_port,
                              ssl_context=ssl.create_default_context(), timeout=_TIMEOUT)
     added = 0
@@ -170,7 +174,7 @@ def _sync_sync(acc: Account) -> int:
         if last_uid == 0:
             new = new[-_FIRST_SYNC_LIMIT:]
         budget = 2 * _MAX_MAIL_BYTES
-        for uid in new[:_BATCH_LIMIT]:
+        for uid in new[:min(space, _BATCH_LIMIT)]:
             typ, meta = imap.uid("FETCH", str(uid), "(RFC822.SIZE)")
             size = re.search(rb"RFC822\.SIZE (\d+)", b" ".join(x for x in meta if isinstance(x, bytes)))
             if typ != "OK" or not size:

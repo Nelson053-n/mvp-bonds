@@ -43,17 +43,19 @@ async def mail_status(admin: dict = Depends(get_admin_user)) -> dict:
     boxes = [{"key": a.key, "address": a.address} for a in mail_client.accounts()]
     return {"configured": mail_client.mail_configured(),
             "address": boxes[0]["address"] if boxes else "",
-            "accounts": boxes,
+            "accounts": boxes, "capacity": storage_service.mail_capacity(),
             "unread": storage_service.count_unread_mail()}
 
 
 @router.get("")
 async def list_mail(direction: str = Query("in", pattern="^(in|out)$"),
                     limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
+                    archived: bool = False,
                     mailbox: str | None = Query(None, pattern="^(support|alert)$"),
                     admin: dict = Depends(get_admin_user)) -> dict:
     return {"unread": storage_service.count_unread_mail(mailbox),
-            "items": storage_service.list_mail(direction, limit, offset, mailbox)}
+            "capacity": storage_service.mail_capacity(),
+            "items": storage_service.list_mail(direction, limit, offset, mailbox, archived)}
 
 
 @router.post("/sync")
@@ -65,7 +67,8 @@ async def sync_now(admin: dict = Depends(get_admin_user)) -> dict:
     except Exception as exc:
         logger.warning("support mail manual sync failed: %s %s", type(exc).__name__, exc)
         raise HTTPException(status_code=502, detail="Не удалось связаться с почтовым сервером")
-    return {"added": added, "unread": storage_service.count_unread_mail()}
+    return {"added": added, "unread": storage_service.count_unread_mail(),
+            "capacity": storage_service.mail_capacity()}
 
 
 @router.post("/send")

@@ -137,3 +137,59 @@ async def test_webhook_trusts_only_exact_local_proxy(monkeypatch, peer, forwarde
     async with httpx.AsyncClient(transport=transport, base_url="https://bondai.test") as c:
         response = await c.post("/billing/webhook", headers={"X-Forwarded-For": forwarded}, json={})
     assert response.status_code == expected
+
+
+@pytest.mark.parametrize("plan", ["donation", "month"])
+async def test_refunds_net_revenue_replay_and_reconciliation(client, monkeypatch, plan):
+    uid = storage_service.create_user("refund182_" + plan, "fixture")
+    prior = storage_service.get_user_by_id(uid)["pro_until"]
+    amount = 300 if plan == "donation" else yk.PLANS[plan][0]
+    p = _payment(value=str(amount))
+    p["metadata"] = {"user_id": str(uid), **({"kind": plan} if plan == "donation" else {"plan": plan})}
+
+    async def get(pid):
+        assert pid == PID
+        return p
+    monkeypatch.setattr(yk, "get_payment", get)
+    monkeypatch.setattr(billing.settings, "yookassa_webhook_ip_check", False)
+    async def notify(refund=None):
+        event = {"event": "payment.succeeded", "object": {"id": PID}}
+        if refund is not None:
+            event = {"event": "refund.succeeded", "object": {"payment_id": PID}}
+            p["refunded_amount"] = {"currency": "RUB", "value": str(refund)}
+        return (await client.post("/billing/webhook", json=event)).status_code
+
+    assert await notify() == 200
+    active = storage_service.get_user_by_id(uid)["pro_until"]
+    assert (active == prior) == (plan == "donation")
+    assert await notify("0.00") == 503
+    assert await notify("12.345") == 503
+    for returned in ["12.34", "12.34", "5.00"]:
+        assert await notify(returned) == 200
+        assert storage_service.get_revenue_by_day(1)["total"] == round(amount - 12.34, 2)
+        assert storage_service.get_user_by_id(uid)["pro_until"] == active
+    p["refunded_amount"] = p["amount"]
+    await billing.reconcile_paid_batch("")
+    assert storage_service.get_revenue_by_day(1)["total"] == 0
+    assert await notify(amount) == 200
+    p.pop("refunded_amount")
+    assert await notify() == 200
+    row, = storage_service.get_pro_payments()
+    assert row["amount"] == amount and row["refunded"] == amount and row["net"] == 0
+    assert row["status"] == "refunded"
+    assert storage_service.get_user_by_id(uid)["pro_until"] == prior
+
+
+async def test_legacy_payment_review_preserves_manual_access(monkeypatch):
+    uid = storage_service.create_user("legacy182", "fixture")
+    storage_service.set_user_pro(uid, True, "2031-01-01")
+    storage_service.record_pro_payment(PID, uid, "legacy182", "month", 199, "succeeded")
+    async def get(pid):
+        p = _payment(value="199")
+        p.update(metadata={"user_id": str(uid), "plan": "month"}, refunded_amount=p["amount"])
+        return p
+    monkeypatch.setattr(yk, "get_payment", get)
+    await billing.reconcile_paid_batch("")
+    row, = storage_service.get_pro_payments()
+    assert row["status"] == "refunded" and row["review_required"]
+    assert storage_service.get_user_by_id(uid)["pro_until"] == "2031-01-01"

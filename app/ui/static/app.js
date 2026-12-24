@@ -7130,7 +7130,12 @@
             const tdDate = document.createElement('td'); tdDate.textContent = date;
             const tdUser = document.createElement('td'); tdUser.textContent = (p.username || '') + ' #' + (p.user_id || '');
             const tdPlan = document.createElement('td'); tdPlan.textContent = planTxt;
-            const tdAmount = document.createElement('td'); tdAmount.textContent = Math.round(p.amount || 0) + ' ₽';
+            const tdAmount = document.createElement('td');
+            const rub = n => Number(n).toLocaleString('ru-RU', {maximumFractionDigits: 2}) + ' ₽';
+            tdAmount.textContent = rub(p.net ?? p.amount);
+            if (p.refunded) tdAmount.textContent += ' · Возврат ' + rub(p.refunded) + ' из ' + rub(p.amount);
+            if (p.status === 'canceled') tdAmount.textContent += ' · Отменён';
+            if (p.review_required) tdAmount.textContent += ' · Проверить срок Pro';
             const tdReceipt = document.createElement('td'); tdReceipt.style.textAlign = 'center';
             const cb = document.createElement('input');
             cb.type = 'checkbox'; cb.checked = !!p.receipt_done; cb.style.cursor = 'pointer';
@@ -7258,7 +7263,16 @@
         const r = await apiFetch('/admin/mail/status');
         if (r.ok) _mailSetBadge((await r.json()).unread);
       }
+      let mailArchive = false, mailPage = 0, mailRequest = 0;
+      function adminMailPage(step, toggle = false) {
+        if (toggle) mailArchive = !mailArchive;
+        mailPage = toggle ? 0 : Math.max(0, mailPage + step);
+        adminMailBack('in');
+        adminMailLoad('in').catch(() => toast('Не удалось загрузить письма', 'error'));
+      }
       async function adminMailLoad(dir, sync) {
+        const inbox = dir === 'in';
+        const request = inbox ? ++mailRequest : 0;
         const body = document.getElementById(`adm-mail-${dir}-body`);
         const note = document.getElementById(`adm-mail-${dir}-note`);
         if (!body) return;
@@ -7271,13 +7285,37 @@
             note.style.display = '';
           }
         }
-        const r = await apiFetch(`/admin/mail?direction=${dir}&limit=100`);
+        const page = inbox ? '&limit=101&offset=' + mailPage * 100 + '&archived=' + mailArchive : '&limit=100';
+        const r = await apiFetch('/admin/mail?direction=' + dir + page);
+        if (inbox && request !== mailRequest) return;
         if (!r.ok) { body.replaceChildren(_mailEl('tr')); return; }
         const d = await r.json();
         _mailSetBadge(d.unread);
+        if (inbox) {
+          if (!d.items.length && mailPage) return adminMailPage(-1);
+          document.getElementById('adm-mail-folder').textContent = 'Почта поддержки · ' + (mailArchive ? 'Архив' : 'Входящие');
+          document.getElementById('adm-mail-switch').textContent = mailArchive ? 'Входящие' : 'Архив';
+          document.getElementById('adm-mail-pages').hidden = !mailPage && d.items.length <= 100;
+          document.getElementById('adm-mail-prev').disabled = !mailPage;
+          document.getElementById('adm-mail-next').disabled = d.items.length <= 100;
+          document.getElementById('adm-mail-page').textContent = ' Страница ' + (mailPage + 1) + ' ';
+          d.items = d.items.slice(0, 100);
+          const status = document.getElementById('adm-mail-capacity');
+          status.replaceChildren();
+          for (const box of d.capacity || []) {
+            const line = document.createElement('div');
+            line.textContent = box.mailbox + ' · Входящие ' + box.inbox + '/' + box.inbox_limit +
+              ' · Архив ' + box.archive + '/' + box.archive_limit;
+            if (box.full || box.archive >= box.archive_limit * 0.9) {
+              line.style.color = 'var(--red-600)';
+              line.textContent += box.full ? ' · Загрузка приостановлена. Освободите место и обновите почту. Оригиналы остаются на сервере.' : ' · Архив почти заполнен.';
+            }
+            status.appendChild(line);
+          }
+        }
         body.replaceChildren();
         if (!d.items.length) {
-          const tr = _mailEl('tr'); const td = _mailEl('td', dir === 'in' ? 'Входящих пока нет' : 'Отправленных писем пока нет', 'text-align:center;color:var(--text-muted);padding:12px;');
+          const tr = _mailEl('tr'); const td = _mailEl('td', dir === 'in' ? (mailArchive ? 'Архив пуст' : 'Входящих пока нет') : 'Отправленных писем пока нет', 'text-align:center;color:var(--text-muted);padding:12px;');
           td.colSpan = 4; tr.appendChild(td); body.appendChild(tr);
           return;
         }
