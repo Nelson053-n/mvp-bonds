@@ -19,6 +19,7 @@ from app.api.deps import get_current_user, get_portfolio_or_403, portfolio_limit
 from app.services.moex_service import valid_secid
 from app.config import settings as app_settings
 from app.services.cache_service import cache_service
+from app.services.csv_import import bounded_rows, csv_text
 from app.services.cbr_service import cbr_service
 from app.services.portfolio_service import portfolio_service
 from app.services.storage_service import storage_service
@@ -164,8 +165,8 @@ async def export_all_portfolios(
         items = storage_service.get_items(p["id"])
         for item in items:
             writer.writerow([
-                p["name"],
-                item["ticker"],
+                csv_text(p["name"]),
+                csv_text(item["ticker"]),
                 item["instrument_type"],
                 item["quantity"],
                 item["purchase_price"],
@@ -199,7 +200,6 @@ async def import_all_portfolios(
     except UnicodeDecodeError:
         text = content.decode("cp1251")
 
-    from app.services.csv_import import bounded_rows
     reader = bounded_rows(text, current_user["sub"])
     required = {"portfolio_name", "ticker", "instrument_type", "quantity", "purchase_price"}
 
@@ -832,7 +832,7 @@ async def portfolio_tax_report_csv(
     w.writerow(["Тикер", "Название", "Кол-во", "Затраты, ₽", "Стоимость, ₽",
                 "Финрезультат, ₽", "Купоны получены, ₽"])
     for p in report["positions"]:
-        w.writerow([p["ticker"], p["name"], p["quantity"], p["purchase_cost"],
+        w.writerow([csv_text(p["ticker"]), csv_text(p["name"]), p["quantity"], p["purchase_cost"],
                     p["current_value"], p["result"], p["coupons_received"]])
     s = report["summary"]
     w.writerow([])

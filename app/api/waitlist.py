@@ -1,5 +1,6 @@
 """Waitlist router for Pro plan email collection."""
 
+import json
 import re
 import sqlite3
 
@@ -16,8 +17,19 @@ _EMAIL_RE = re.compile(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$')
 @router.post("/waitlist")
 async def join_waitlist(request: Request):
     """Public endpoint: add email to Pro waitlist."""
+    ip = request.client.host if request.client else "unknown"
+    if not storage_service.check_rate_limit(f"waitlist:{ip}", 3600, 10) or not storage_service.check_rate_limit("waitlist-global", 3600, 200):
+        return JSONResponse(status_code=429, content={"detail": "Повторите позже"})
+    length = request.headers.get("content-length")
+    if length and (not length.isascii() or not length.isdigit() or len(length) > 10 or int(length) > 2048):
+        return JSONResponse(status_code=413, content={"detail": "Слишком большой запрос"})
+    raw = bytearray()
+    async for block in request.stream():
+        if len(raw) + len(block) > 2048:
+            return JSONResponse(status_code=413, content={"detail": "Слишком большой запрос"})
+        raw.extend(block)
     try:
-        body = await request.json()
+        body = json.loads(raw)
     except Exception:
         return JSONResponse(status_code=400, content={"detail": "Неверный формат запроса"})
 
@@ -29,9 +41,6 @@ async def join_waitlist(request: Request):
     if len(email) > 254:
         return JSONResponse(status_code=422, content={"detail": "Email слишком длинный"})
 
-    ip = request.client.host if request.client else "unknown"
-    if not storage_service.check_rate_limit(f"waitlist:{ip}", 3600, 10) or not storage_service.check_rate_limit("waitlist-global", 3600, 200):
-        return JSONResponse(status_code=429, content={"detail": "Повторите позже"})
     try:
         storage_service.add_waitlist_email(email)
     except OverflowError:

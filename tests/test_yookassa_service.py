@@ -194,6 +194,7 @@ def test_grant_pro_succeeded(settings_override):
 
     granted = _grant_pro_from_payment({
         "id": "pay_ok",
+               "amount": {"currency": "RUB", "value": str(yk.PLANS["month"][0])},
         "status": "succeeded",
         "metadata": {"user_id": str(uid), "plan": "month"},
     })
@@ -213,6 +214,7 @@ def test_grant_pro_records_payment(settings_override):
     uid = storage_service.create_user("yk_buyer2", "$2b$dummyhash")
     _grant_pro_from_payment({
         "id": "pay_recorded",
+               "amount": {"currency": "RUB", "value": str(yk.PLANS["year"][0])},
         "status": "succeeded",
         "metadata": {"user_id": str(uid), "plan": "year"},
     })
@@ -252,7 +254,8 @@ def test_duplicate_notification_does_not_extend_twice(settings_override):
     from app.api.billing import _grant_pro_from_payment
     from app.services.storage_service import storage_service
     uid = storage_service.create_user("dup_pay_user", "x")
-    payment = {"id": "11111111-2222-3333-4444-555555555555", "status": "succeeded",
+    payment = {"id": "11111111-2222-3333-4444-555555555555",
+               "amount": {"currency": "RUB", "value": str(yk.PLANS["month"][0])}, "status": "succeeded",
                "metadata": {"user_id": str(uid), "plan": "month"}}
     assert _grant_pro_from_payment(payment) is True
     first = storage_service.get_user_by_id(uid)["pro_until"]

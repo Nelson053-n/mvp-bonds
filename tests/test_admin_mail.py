@@ -49,9 +49,13 @@ class FakeImap:
     def __init__(self, *a, **k): ...
     def login(self, u, p): return "OK", []
     def select(self, box, readonly=False): return "OK", [b"1"]
-    def response(self, name): return name, [self.validity]
+    def response(self, name):
+        if name == "UIDNEXT":
+            return name, [str(max(self.mails, default=0) + 1).encode()]
+        return name, [self.validity]
     def uid(self, cmd, *args):
         if cmd == "SEARCH":
+            assert args[1] == "UID" and ":" in args[2]
             return "OK", [b" ".join(str(u).encode() for u in self.mails)]
         uid = int(args[0])
         if args[1] == "(RFC822.SIZE)":
@@ -260,3 +264,15 @@ async def test_large_message_kept_on_server_and_next_imported(imap, monkeypatch)
     assert await mail_client.sync_inbox() == 2
     assert imap.fetched == [6]
     assert await mail_client.sync_inbox() == 0
+
+
+async def test_mail_limit_resumes_without_losing_next_uid(imap, monkeypatch):
+    from app.services.storage import mail
+    monkeypatch.setattr(mail, "_MAX_INBOX_ROWS", 1)
+    imap.mails = {5: _raw(mid="<m5@x>"), 6: _raw(mid="<m6@x>")}
+    await mail_client.sync_inbox()
+    assert storage_service.get_setting("mail_imap_last_uid_support") == "5"
+    assert storage_service.count_unread_mail() == 1
+    monkeypatch.setattr(mail, "_MAX_INBOX_ROWS", 2)
+    assert await mail_client.sync_inbox() == 1
+    assert storage_service.get_setting("mail_imap_last_uid_support") == "6"

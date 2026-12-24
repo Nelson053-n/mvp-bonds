@@ -146,12 +146,30 @@ def _sync_sync(acc: Account) -> int:
         if validity and storage_service.get_setting(key_validity, "") != validity:
             # UID после смены UIDVALIDITY несравнимы со старыми; дубли отсекает msg_id
             last_uid = 0
+            storage_service.set_setting(key_uid, '0')
             storage_service.set_setting(key_validity, validity)
-        typ, data = imap.uid("SEARCH", None, "ALL")
-        uids = sorted(int(u) for u in (data[0] or b"").split())
-        new = [u for u in uids if u > last_uid]
+        # Bound the UID range even on the first sync of a large mailbox.
+        _, hint = imap.response("UIDNEXT")
+        if not hint or not hint[0]:
+            typ, status = imap.status("INBOX", "(UIDNEXT)")
+            hint = re.findall(rb"UIDNEXT (\d+)", status[0] or b"") if typ == "OK" else []
+        if not hint:
+            raise ValueError("IMAP UIDNEXT unavailable")
+        newest = int(hint[0]) - 1
+        first = last_uid + 1 if last_uid else max(1, newest - 999)
+        if first > newest:
+            return 0
+        end = min(first + 999, newest)
+        typ, data = imap.uid("SEARCH", None, "UID", f"{first}:{end}")
+        if typ != "OK":
+            raise ValueError("IMAP UID search failed")
+        new = sorted(int(u) for u in (data[0] or b"").split() if first <= int(u) <= end)
+        if not new:
+            storage_service.set_setting(key_uid, str(end))
+            return 0
         if last_uid == 0:
             new = new[-_FIRST_SYNC_LIMIT:]
+        budget = 2 * _MAX_MAIL_BYTES
         for uid in new[:_BATCH_LIMIT]:
             typ, meta = imap.uid("FETCH", str(uid), "(RFC822.SIZE)")
             size = re.search(rb"RFC822\.SIZE (\d+)", b" ".join(x for x in meta if isinstance(x, bytes)))
@@ -160,11 +178,16 @@ def _sync_sync(acc: Account) -> int:
             try:
                 if int(size[1]) > _MAX_MAIL_BYTES:
                     raise ValueError("Message exceeds limits")
+                if int(size[1]) > budget:
+                    break
+                budget -= int(size[1])
                 typ, parts = imap.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{_MAX_MAIL_BYTES + 1}>)")
                 raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
                 if typ != "OK" or not raw or len(raw) != int(size[1]):
                     break
                 m = parse_message(raw)
+                if any(len(v or "") > 4096 for k, v in m.items() if k != "body"):
+                    raise ValueError("Header too long")
             except (ValueError, RecursionError, LookupError, TypeError, OverflowError):
                 logger.warning("Oversized or invalid mail uid=%d", uid)
                 m = dict(msg_id=f"limited-{acc.key}-{validity}-{uid}", from_addr="", to_addr="",

@@ -137,53 +137,38 @@ def _record_donation(payment: dict) -> bool:
 
 
 def _grant_pro_from_payment(payment: dict) -> bool:
-    """Grant Pro to the user named in a *verified* succeeded payment. Idempotent by payment id."""
-    if not payment or payment.get("status") != "succeeded":
+    """Apply only the current state fetched directly from the provider."""
+    from decimal import Decimal, InvalidOperation
+    if not payment or payment.get("status") not in ("succeeded", "canceled") or not payment.get("id"):
         return False
     meta = payment.get("metadata") or {}
-    try:
-        user_id = int(meta.get("user_id"))
-    except (TypeError, ValueError):
-        return False
     plan = meta.get("plan")
-    plan_info = yookassa_service.PLANS.get(plan)
-    if not plan_info:
+    if plan not in yookassa_service.PLANS:
         return False
-    amount, days = plan_info
-    user = storage_service.get_user_by_id(user_id)
-    # Сначала «застолбить» платёж: ЮKassa повторяет уведомления, и каждое
-    # повторное продлевало Pro ещё на срок тарифа (аудит 12.10.2026, LOW).
-    # Учёт для НПД (чеки в «Мой налог» вносятся руками) — та же запись.
-    payment_id = str(payment.get("id") or "")
-    if payment_id:
-        if not storage_service.record_pro_payment(
-            payment_id=payment_id, user_id=user_id,
-            username=(user or {}).get("username", ""),
-            plan=plan, amount=float(amount), status="succeeded",
-        ):
-            logger.info("AUDIT pro_payment_duplicate: payment_id=%s user_id=%d", payment_id, user_id)
-            return True
-    # Extend from the later of now / current expiry so stacking a renewal adds time.
-    from datetime import date, timedelta
-    base = date.today()
-    if user and user.get("pro_until"):
-        try:
-            cur = date.fromisoformat(str(user["pro_until"])[:10])
-            if cur > base:
-                base = cur
-        except ValueError:
-            pass
-    until = (base + timedelta(days=days)).isoformat()
+    amount, days = yookassa_service.PLANS[plan]
+    status = payment["status"]
     try:
-        storage_service.set_user_pro(user_id, True, until)
-    except Exception:
-        # Pro не выдан — снять заявку на платёж, иначе повтор уведомления
-        # ЮKassa счёл бы его дублем, и оплата пропала бы навсегда.
-        if payment_id:
-            storage_service.delete_pro_payment(payment_id)
-        raise
-    logger.info("AUDIT pro_granted_via_payment: user_id=%d plan=%s until=%s", user_id, plan, until)
-    return True
+        user_id = int(meta["user_id"])
+        paid = payment["amount"]
+        total = Decimal(paid["value"])
+        if paid["currency"] != "RUB" or not total.is_finite() or total <= 0:
+            return False
+        refund = payment.get("refunded_amount")
+        if refund:
+            returned = Decimal(refund["value"])
+            if refund["currency"] != "RUB" or not returned.is_finite() or not 0 <= returned <= total:
+                return False
+            if returned == total:
+                status = "refunded"
+            elif returned:
+                logger.warning("AUDIT partial refund requires review user_id=%d", user_id)
+        if status == "succeeded" and total != Decimal(str(amount)):
+            return False
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return False
+    applied = storage_service.apply_pro_payment(payment["id"], user_id, plan, float(total), days, status)
+    logger.info("AUDIT pro_payment user_id=%d status=%s applied=%s", user_id, status, applied)
+    return applied
 
 
 @router.post("/webhook")
@@ -212,15 +197,41 @@ async def billing_webhook(request: Request) -> dict:
         body = await request.json()
     except Exception:
         return {"ok": True}  # always 200 so YooKassa doesn't retry-storm
-    obj = (body or {}).get("object") or {}
-    payment_id = obj.get("id")
+    if not isinstance(body, dict) or not isinstance(body.get("object"), dict):
+        return {"ok": True}
+    obj = body["object"]
+    refund = body.get("event") == "refund.succeeded"
+    payment_id = obj.get("payment_id" if refund else "id")
     # (3) Bail out before any outbound call if the id isn't a YooKassa UUID.
-    if not payment_id or not _UUID_RE.match(str(payment_id)):
+    if not isinstance(payment_id, str) or not _UUID_RE.fullmatch(payment_id):
         return {"ok": True}
     verified = await yookassa_service.get_payment(payment_id)
-    if verified:
-        if (verified.get("metadata") or {}).get("kind") == "donation":
-            _record_donation(verified)
-        else:
-            _grant_pro_from_payment(verified)
+    if not verified or verified.get("id") != payment_id or (refund and not verified.get("refunded_amount")):
+        raise HTTPException(503, "Не удалось проверить состояние платежа")
+    if (verified.get("metadata") or {}).get("kind") == "donation":
+        _record_donation(verified)
+    elif not _grant_pro_from_payment(verified) and refund:
+        raise HTTPException(503, "Не удалось применить возврат")
     return {"ok": True}
+
+
+async def reconcile_paid_batch(after: str) -> str:
+    """Recheck only attributable active grants in case a refund notification was missed."""
+    ids = storage_service.active_payment_ids(after)
+    for payment_id in ids:
+        verified = await yookassa_service.get_payment(payment_id)
+        if verified and verified.get("id") == payment_id:
+            _grant_pro_from_payment(verified)
+    return ids[-1] if len(ids) == 50 else ""
+
+
+async def payment_review_loop():
+    import asyncio
+    after = ""
+    while True:
+        await asyncio.sleep(300 if after else 3600)
+        try:
+            if yookassa_service.enabled():
+                after = await reconcile_paid_batch(after)
+        except Exception:
+            logger.exception("Payment reconciliation failed")

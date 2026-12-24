@@ -33,6 +33,8 @@ def trade(kind, hours, qty=10, **fields):
 @pytest.fixture
 def broker(monkeypatch, storage_service, client, auth_headers):
     db = storage_service
+    with db._connect() as conn:
+        conn.execute("DELETE FROM rate_limits WHERE key LIKE 'broker-sync%'")
     pid = db.create_portfolio(1, "Synthetic T-Bank")
     db.upsert_sync_config(pid, "fake", "test", "account", True)
     seen = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
@@ -89,7 +91,8 @@ def broker(monkeypatch, storage_service, client, auth_headers):
     monkeypatch.setattr(tbank, "user_can_autosync", lambda _: True)
     monkeypatch.setattr(tbank_sync_service, "decrypt_and_maybe_migrate", lambda _: ("synthetic", None))
     monkeypatch.setattr(TBankService, "_post", post)
-    return data
+    yield data
+    db.delete_portfolio(pid)
 
 
 @pytest.mark.parametrize("case", [
@@ -345,3 +348,26 @@ async def test_incomplete_journal_never_replaces_active_coupons(broker):
     b.journal.update(hasNext=True)
     b.journal["items"][-1]["payment"]["units"] = "60"
     assert not (await b.sync())["ok"] and b.coupons() == before
+
+
+async def test_history_page_limit_preserves_positions(broker, monkeypatch):
+    from app.services import tbank_service
+    monkeypatch.setattr(tbank_service, "_HISTORY_PAGES", 1)
+    broker.hold()
+    before = broker.coupons()
+    broker.journal.update(hasNext=True, nextCursor="page-2")
+    broker.page2 = {"items": [trade("BUY", -10)], "hasNext": False}
+    result = await broker.request()
+    assert result.status_code == 400 and "лимит" in result.json()["detail"]
+    assert broker.coupons() == before
+    assert broker.db.get_tbank_items(broker.pid)[0]["ticker"] == "A"
+
+
+async def test_broker_owner_and_request_caps(broker):
+    tbank_sync_service._active_owners.add(1)
+    try:
+        for _ in range(6):
+            assert (await broker.sync())["skipped"]
+        assert (await broker.request()).status_code == 429
+    finally:
+        tbank_sync_service._active_owners.discard(1)

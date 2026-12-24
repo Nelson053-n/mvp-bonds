@@ -209,6 +209,12 @@ def _get_portfolio_or_403(portfolio_id: int, user_id: int) -> dict:
     return portfolio
 
 
+def _charge_sync(user_id: int) -> None:
+    if (not storage_service.check_rate_limit(f"broker-sync:{user_id}", 60, 6)
+            or not storage_service.check_rate_limit("broker-sync-global", 60, 30)):
+        raise HTTPException(429, "Повторите синхронизацию через минуту")
+
+
 # ── Auto-sync endpoints ──────────────────────────────────────────────────────
 
 @router.post("/sync/enable")
@@ -230,6 +236,7 @@ async def tbank_sync_enable(
                    "Оформите Pro, чтобы продолжить.",
         )
 
+    _charge_sync(user_id)
     # Validate token
     svc = TBankService(payload.token)
     try:
@@ -394,6 +401,7 @@ async def tbank_sync_now(
                    "Оформите Pro, чтобы продолжить.",
         )
 
+    _charge_sync(user_id)
     try:
         result = await do_sync_one(payload.portfolio_id, cfg)
     except TBankError as exc:

@@ -165,6 +165,8 @@ class UsersMixin:
                 "UPDATE users SET is_pro = ?, pro_until = ? WHERE id = ?",
                 (1 if is_pro else 0, pro_until if is_pro else None, user_id),
             )
+            # An explicit manual assignment supersedes earlier paid periods.
+            conn.execute("DELETE FROM pro_grants WHERE user_id=?", (user_id,))
             conn.commit()
             logger.info("AUDIT set_user_pro: user_id=%d is_pro=%s until=%s", user_id, is_pro, pro_until)
             return int(cursor.rowcount)

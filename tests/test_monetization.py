@@ -358,13 +358,13 @@ async def _async_none():
 
 def test_grant_pro_from_payment(monkeypatch):
     from app.api import billing
-    captured = {}
-    monkeypatch.setattr(billing.storage_service, "get_user_by_id", lambda uid: {"pro_until": None})
-    monkeypatch.setattr(billing.storage_service, "set_user_pro",
-                        lambda uid, pro, until: captured.update({"uid": uid, "pro": pro, "until": until}))
-    payment = {"status": "succeeded", "metadata": {"user_id": "7", "plan": "month"}}
+    uid = billing.storage_service.create_user("paid_user", "synthetic")
+    before = billing.storage_service.get_user_by_id(uid)["pro_until"]
+    payment = {"id": "paid_user_month",
+               "amount": {"currency": "RUB", "value": str(billing.yookassa_service.PLANS["month"][0])}, "status": "succeeded",
+               "metadata": {"user_id": str(uid), "plan": "month"}}
     assert billing._grant_pro_from_payment(payment) is True
-    assert captured["uid"] == 7 and captured["pro"] is True and captured["until"]
+    assert billing.storage_service.get_user_by_id(uid)["pro_until"] > before
 
 
 def test_grant_pro_ignores_unpaid(monkeypatch):
@@ -386,7 +386,8 @@ async def test_admin_payments_requires_auth(client):
 async def test_payment_recorded_on_grant(client, auth_headers, monkeypatch):
     # A succeeded payment is logged to the ledger and shows up in /admin/payments.
     from app.api import billing
-    payment = {"id": "pay_test_1", "status": "succeeded",
+    payment = {"id": "pay_test_1",
+               "amount": {"currency": "RUB", "value": str(billing.yookassa_service.PLANS["month"][0])}, "status": "succeeded",
                "metadata": {"user_id": "1", "plan": "month"}}
     billing._grant_pro_from_payment(payment)
     r = await client.get("/admin/payments", headers=auth_headers)
@@ -397,7 +398,8 @@ async def test_payment_recorded_on_grant(client, auth_headers, monkeypatch):
 
 async def test_payment_receipt_toggle(client, auth_headers):
     from app.api import billing
-    billing._grant_pro_from_payment({"id": "pay_test_2", "status": "succeeded",
+    billing._grant_pro_from_payment({"id": "pay_test_2",
+               "amount": {"currency": "RUB", "value": str(billing.yookassa_service.PLANS["year"][0])}, "status": "succeeded",
                                      "metadata": {"user_id": "1", "plan": "year"}})
     r = await client.patch("/admin/payments/pay_test_2/receipt",
                            json={"done": True}, headers=auth_headers)

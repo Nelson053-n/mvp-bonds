@@ -1,5 +1,7 @@
 """Mail mixin: письма ящика поддержки (входящие по IMAP и отправленные из админки)."""
 
+_MAX_INBOX_ROWS = 2000
+
 _COLS = ("id, direction, msg_id, from_addr, to_addr, cc, subject, body, in_reply_to, date, is_read, "
          "answered, mailbox")
 _LIST_COLS = ("id, direction, from_addr, to_addr, subject, substr(body, 1, 160), date, is_read, answered, "
@@ -18,6 +20,16 @@ class MailMixin:
         mailbox — ящик, на который письмо пришло (support / alert).
         """
         with self._connect() as conn:
+            if direction == "in":
+                conn.execute("BEGIN IMMEDIATE")
+                count = conn.execute("SELECT COUNT(*) FROM mail_messages WHERE direction='in' AND mailbox=?",
+                                     (mailbox,)).fetchone()[0]
+                if count >= _MAX_INBOX_ROWS:
+                    raise OverflowError("Локальная копия ящика заполнена. Письма остаются на сервере.")
+                if len(body or "") > 20000:
+                    raise ValueError("Invalid mail body length")
+                if any(len(field or "") > 4096 for field in (msg_id, from_addr, to_addr, subject, cc, in_reply_to, date)):
+                    raise ValueError("Invalid mail header length")
             cur = conn.execute(
                 "INSERT OR IGNORE INTO mail_messages "
                 "(direction, msg_id, from_addr, to_addr, cc, subject, body, in_reply_to, date, is_read, "

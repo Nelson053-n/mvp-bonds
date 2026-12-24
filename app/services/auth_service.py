@@ -50,7 +50,7 @@ class AuthService:
 
     # Rate limiting for login (via SQLite)
     _LOGIN_RATE_WINDOW = 300   # 5 min window
-    _LOGIN_RATE_MAX = 20       # per-username cap per window
+    _LOGIN_RATE_MAX = 20       # per login and source address
     _LOGIN_IP_RATE_MAX = 30    # per-IP cap per window
 
     def _check_login_rate_limit(self, key: str) -> bool:
@@ -96,11 +96,11 @@ class AuthService:
         Returns token dict on success, None on failure.
         """
         # Rate limit by IP first (defends against credential-stuffing across many usernames),
-        # then by username (defends against single-target bruteforce + enumeration).
+        # then by the pair so one source cannot lock out other addresses.
         if not self._check_login_ip_rate_limit(client_ip):
             logger.warning("Login rate limit exceeded for ip=%s", client_ip)
             return None
-        rate_key = f"login:{username}"
+        rate_key = f"login:pair:{client_ip}:{username}"
         if not self._check_login_rate_limit(rate_key):
             logger.warning("Account login limit exceeded for ip=%s", client_ip)
             return None

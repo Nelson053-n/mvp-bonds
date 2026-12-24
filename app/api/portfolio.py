@@ -23,6 +23,7 @@ from app.models import (
     ValidationResponse,
 )
 from app.services.cache_service import cache_service
+from app.services.csv_import import bounded_rows, csv_text
 from app.services.portfolio_service import portfolio_service
 from app.services.storage_service import storage_service
 import logging
@@ -296,7 +297,7 @@ async def export_csv(
     for item in items:
         writer.writerow(
             [
-                item["ticker"],
+                csv_text(item["ticker"]),
                 item["instrument_type"],
                 item["quantity"],
                 item["purchase_price"],
@@ -333,7 +334,6 @@ async def import_csv(
     except UnicodeDecodeError:
         text = content.decode("cp1251")
 
-    from app.services.csv_import import bounded_rows
     reader = bounded_rows(text, current_user["sub"])
     required = {"ticker", "instrument_type", "quantity", "purchase_price"}
 

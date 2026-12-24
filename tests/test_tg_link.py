@@ -15,7 +15,9 @@ from app.services.telegram_bot_service import TelegramBotService
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(TelegramBotService, "verified_link_name", AsyncMock(return_value="bondinfoai_bot"))
     with storage_service._connect() as conn:
         conn.execute("DELETE FROM tg_link_nonces")
         conn.execute("DELETE FROM rate_limits")
