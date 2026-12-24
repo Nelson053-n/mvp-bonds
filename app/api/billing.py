@@ -117,35 +117,25 @@ def _record_donation(payment: dict) -> bool:
     """
     if not payment or payment.get("status") != "succeeded":
         return False
-    meta = payment.get("metadata") or {}
-    try:
-        user_id = int(meta.get("user_id"))
-        amount = float((payment.get("amount") or {}).get("value"))
-    except (TypeError, ValueError):
-        return False
-    payment_id = str(payment.get("id") or "")
-    if not payment_id or amount <= 0:
-        return False
-    user = storage_service.get_user_by_id(user_id)
-    if storage_service.record_pro_payment(
-        payment_id=payment_id, user_id=user_id,
-        username=(user or {}).get("username", ""),
-        plan="donation", amount=amount, status="succeeded",
-    ):
-        logger.info("AUDIT donation_received: user_id=%d amount=%.0f payment_id=%s", user_id, amount, payment_id)
-    return True
+    return _apply_verified_payment(payment, donation=True)
 
 
 def _grant_pro_from_payment(payment: dict) -> bool:
+    return _apply_verified_payment(payment, donation=False)
+
+
+def _apply_verified_payment(payment: dict, *, donation: bool, existing_only: bool = False) -> bool:
     """Apply only the current state fetched directly from the provider."""
     from decimal import Decimal, InvalidOperation
     if not payment or payment.get("status") not in ("succeeded", "canceled") or not payment.get("id"):
         return False
     meta = payment.get("metadata") or {}
-    plan = meta.get("plan")
-    if plan not in yookassa_service.PLANS:
+    if donation != (meta.get("kind") == "donation"):
         return False
-    amount, days = yookassa_service.PLANS[plan]
+    plan = "donation" if donation else meta.get("plan")
+    if not donation and plan not in yookassa_service.PLANS:
+        return False
+    amount, days = (None, 0) if donation else yookassa_service.PLANS[plan]
     status = payment["status"]
     try:
         user_id = int(meta["user_id"])
@@ -153,20 +143,26 @@ def _grant_pro_from_payment(payment: dict) -> bool:
         total = Decimal(paid["value"])
         if paid["currency"] != "RUB" or not total.is_finite() or total <= 0:
             return False
+        if total > 1_000_000_000 or total != total.quantize(Decimal("0.01")):
+            return False
+        returned = Decimal(0)
         refund = payment.get("refunded_amount")
         if refund:
             returned = Decimal(refund["value"])
             if refund["currency"] != "RUB" or not returned.is_finite() or not 0 <= returned <= total:
                 return False
+            if returned != returned.quantize(Decimal("0.01")):
+                return False
             if returned == total:
                 status = "refunded"
-            elif returned:
-                logger.warning("AUDIT partial refund requires review user_id=%d", user_id)
-        if status == "succeeded" and total != Decimal(str(amount)):
-            return False
+        if not donation and status == "succeeded" and total != Decimal(str(amount)):
+            existing_only = True
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return False
-    applied = storage_service.apply_pro_payment(payment["id"], user_id, plan, float(total), days, status)
+    applied = storage_service.apply_pro_payment(
+        payment["id"], user_id, plan, float(total), days, status,
+        refunded_minor=int(returned * 100), allow_new=not existing_only,
+    )
     logger.info("AUDIT pro_payment user_id=%d status=%s applied=%s", user_id, status, applied)
     return applied
 
@@ -208,20 +204,33 @@ async def billing_webhook(request: Request) -> dict:
     verified = await yookassa_service.get_payment(payment_id)
     if not verified or verified.get("id") != payment_id or (refund and not verified.get("refunded_amount")):
         raise HTTPException(503, "Не удалось проверить состояние платежа")
+    if refund:
+        from decimal import Decimal, InvalidOperation
+        try:
+            if not Decimal(verified["refunded_amount"]["value"]) > 0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise HTTPException(503, "Возврат пока не подтверждён") from None
     if (verified.get("metadata") or {}).get("kind") == "donation":
-        _record_donation(verified)
-    elif not _grant_pro_from_payment(verified) and refund:
+        applied = _record_donation(verified)
+    else:
+        applied = _grant_pro_from_payment(verified)
+    if refund and not applied:
         raise HTTPException(503, "Не удалось применить возврат")
     return {"ok": True}
 
 
 async def reconcile_paid_batch(after: str) -> str:
-    """Recheck only attributable active grants in case a refund notification was missed."""
+    """Recheck settled payments, including donations and pre-ledger purchases."""
     ids = storage_service.active_payment_ids(after)
     for payment_id in ids:
+        if not _UUID_RE.fullmatch(payment_id):
+            continue
         verified = await yookassa_service.get_payment(payment_id)
-        if verified and verified.get("id") == payment_id:
-            _grant_pro_from_payment(verified)
+        if verified and verified.get("id") == payment_id and (
+                verified.get("refunded_amount") or verified.get("status") == "canceled"):
+            donation = (verified.get("metadata") or {}).get("kind") == "donation"
+            _apply_verified_payment(verified, donation=donation, existing_only=True)
     return ids[-1] if len(ids) == 50 else ""
 
 

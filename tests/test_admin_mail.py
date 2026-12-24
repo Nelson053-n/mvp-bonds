@@ -268,6 +268,7 @@ async def test_large_message_kept_on_server_and_next_imported(imap, monkeypatch)
 
 async def test_mail_limit_resumes_without_losing_next_uid(imap, monkeypatch):
     from app.services.storage import mail
+    monkeypatch.setattr(mail, "_MAX_ARCHIVE_ROWS", 0)
     monkeypatch.setattr(mail, "_MAX_INBOX_ROWS", 1)
     imap.mails = {5: _raw(mid="<m5@x>"), 6: _raw(mid="<m6@x>")}
     await mail_client.sync_inbox()
@@ -276,3 +277,21 @@ async def test_mail_limit_resumes_without_losing_next_uid(imap, monkeypatch):
     monkeypatch.setattr(mail, "_MAX_INBOX_ROWS", 2)
     assert await mail_client.sync_inbox() == 1
     assert storage_service.get_setting("mail_imap_last_uid_support") == "6"
+
+
+async def test_archive_resume_and_warning(client, auth_headers, imap, monkeypatch):
+    from app.services.storage import mail
+    monkeypatch.setattr(mail, "_MAX_INBOX_ROWS", 1)
+    monkeypatch.setattr(mail, "_MAX_ARCHIVE_ROWS", 1)
+    imap.mails = {n: _raw(mid=f"<m{n}@x>") for n in range(1, 4)}
+    res = await client.post("/admin/mail/sync", headers=auth_headers)
+    assert res.json()["added"] == 2 and res.json()["capacity"][0]["full"]
+    assert storage_service.get_setting("mail_imap_last_uid_support") == "2"
+    res = await client.get("/admin/mail?archived=true", headers=auth_headers)
+    item, = res.json()["items"]
+    assert storage_service.get_mail(item["id"])["msg_id"] == "<m1@x>"
+    assert storage_service.count_unread_mail() == 2
+    await client.delete("/admin/mail/" + str(item["id"]), headers=auth_headers)
+    assert await mail_client.sync_inbox() == 1
+    assert storage_service.get_setting("mail_imap_last_uid_support") == "3"
+    assert storage_service.count_unread_mail() == 2

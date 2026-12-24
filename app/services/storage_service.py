@@ -135,7 +135,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 24
+    SCHEMA_VERSION = 25
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -194,6 +194,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (22, self._migration_v22),
             (23, self._migration_v23),
             (24, self._migration_v24),
+            (25, self._migration_v25),
         ]
 
         for version, migrate in migrations:
@@ -204,6 +205,17 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v25(self, conn: sqlite3.Connection) -> None:
+        for table, col in (("pro_payments", "refunded_minor"), ("pro_payments", "review_required"),
+                           ("mail_messages", "archived")):
+            if col not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_mail_archive
+                        ON mail_messages(mailbox,direction,archived,id)""")
+        conn.execute("""UPDATE pro_payments SET refunded_minor=round(amount*100),
+                        review_required=(plan!='donation')
+                        WHERE status='refunded' AND refunded_minor=0""")
 
     def _migration_v24(self, conn: sqlite3.Connection) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS pro_grants (
@@ -1523,10 +1535,11 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
     def active_payment_ids(self, after: str) -> list[str]:
         with self._connect() as conn:
             return [r[0] for r in conn.execute(
-                """SELECT payment_id FROM pro_grants WHERE end_on>=date('now') AND payment_id>?
+                """SELECT payment_id FROM pro_payments
+                   WHERE status='succeeded' AND payment_id>? AND length(payment_id)=36
                    ORDER BY payment_id LIMIT 50""", (after,))]
 
-    def apply_pro_payment(self, payment_id, user_id, plan, amount, days, status) -> bool:
+    def apply_pro_payment(self, payment_id, user_id, plan, amount, days, status, refunded_minor=0, allow_new=True) -> bool:
         """Commit ledger state and paid time together, including out-of-order refunds."""
         from datetime import date, datetime, timedelta, timezone
         today = date.today().isoformat()
@@ -1534,16 +1547,30 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.execute("BEGIN IMMEDIATE")
             user = conn.execute("SELECT username,is_pro,pro_until,is_admin FROM users WHERE id=?",
                                 (user_id,)).fetchone()
-            if not user:
+            previous = conn.execute(
+                "SELECT user_id,plan,amount,status FROM pro_payments WHERE payment_id=?", (payment_id,)
+            ).fetchone()
+            if previous:
+                if previous[:3] != (user_id, plan, amount):
+                    return False
+                if previous[3] != "succeeded":
+                    return True
+            elif not allow_new or (not user and plan != "donation"):
                 return False
-            username, active, expiry, admin = user
+            username, active, expiry, admin = user or ("", False, None, False)
             inserted = conn.execute(
                 """INSERT INTO pro_payments(payment_id,user_id,username,plan,amount,status,created_at)
                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(payment_id) DO NOTHING""",
                 (payment_id, user_id, username, plan, amount, status, datetime.now(timezone.utc).isoformat()),
             ).rowcount
+            if refunded_minor:
+                # Provider returns a cumulative total. A delayed notification cannot undo a refund.
+                conn.execute("""UPDATE pro_payments SET refunded_minor=?, review_required=?
+                                WHERE payment_id=? AND refunded_minor<?""",
+                             (refunded_minor, int(plan != "donation" and status == "succeeded"),
+                              payment_id, refunded_minor))
             if status == "succeeded":
-                if not inserted or admin or (active and expiry is None):
+                if plan == "donation" or not inserted or admin or (active and expiry is None):
                     return True
                 base = max(today, expiry[:10]) if active and expiry else today
                 end = (date.fromisoformat(base) + timedelta(days=days)).isoformat()
@@ -1557,8 +1584,12 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                    AND status='succeeded'""", (status, payment_id, user_id, plan)
             ).rowcount:
                 return True
+            if plan == "donation":
+                return True
             grant = conn.execute("SELECT start_on,end_on FROM pro_grants WHERE payment_id=? AND user_id=?",
                                  (payment_id, user_id)).fetchone()
+            conn.execute("UPDATE pro_payments SET review_required=? WHERE payment_id=?",
+                         (int(not grant), payment_id))
             if not grant:
                 logger.warning("AUDIT refund without attributable paid period user_id=%d", user_id)
                 return True
@@ -1728,13 +1759,16 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
     def get_pro_payments(self, limit: int = 200) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
-                """SELECT payment_id, user_id, username, plan, amount, status, receipt_done, created_at
-                   FROM pro_payments ORDER BY created_at DESC LIMIT ?""",
+                """SELECT payment_id, user_id, username, plan, amount, status, receipt_done, created_at,
+                          refunded_minor, review_required
+                   FROM pro_payments ORDER BY review_required DESC, created_at DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
         return [
             {"payment_id": r[0], "user_id": r[1], "username": r[2], "plan": r[3],
-             "amount": r[4], "status": r[5], "receipt_done": bool(r[6]), "created_at": r[7]}
+             "amount": r[4], "status": r[5], "receipt_done": bool(r[6]), "created_at": r[7],
+             "refunded": r[8] / 100, "review_required": bool(r[9]),
+             "net": round(r[4] - r[8] / 100, 2) if r[5] == "succeeded" else 0}
             for r in rows
         ]
 
@@ -1750,7 +1784,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT substr(created_at, 1, 10) AS d,
-                          SUM(amount) AS total,
+                          SUM(CAST(round(amount*100) AS INTEGER) - refunded_minor) / 100.0 AS total,
                           COUNT(*) AS cnt
                    FROM pro_payments
                    WHERE status = 'succeeded' AND substr(created_at, 1, 10) >= ?
@@ -1767,7 +1801,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             total_sum += amount
             total_cnt += cnt
             series.append({"date": d, "amount": amount, "count": cnt})
-        return {"days": days, "series": series, "total": total_sum, "count": total_cnt}
+        return {"days": days, "series": series, "total": round(total_sum, 2), "count": total_cnt}
 
     def set_payment_receipt_done(self, payment_id: str, done: bool) -> int:
         with self._connect() as conn:
