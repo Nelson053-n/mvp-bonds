@@ -5,6 +5,7 @@ Designed to be broker-agnostic in the future: other brokers can follow
 the same pattern (do_sync_one + _XXXX_INTERVAL background loop).
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from html import escape
@@ -129,7 +130,30 @@ async def _check_coupons(pid, account, result, now, counts=None):
         return "failed"
 
 
+_slots = asyncio.Semaphore(2)
+_active_owners: set[int] = set()
+_active_accounts: set[str] = set()
+
+
 async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
+    owner = cfg.get("user_id")
+    if owner is None:
+        portfolio = storage_service.get_portfolio(portfolio_id)
+        owner = portfolio["user_id"] if portfolio else None
+    account = cfg["tbank_account_id"]
+    if _slots.locked() or owner in _active_owners or account in _active_accounts:
+        return {"skipped": True, "added": 0, "updated": 0, "removed_candidates": [], "errors": []}
+    async with _slots:
+        _active_owners.add(owner)
+        _active_accounts.add(account)
+        try:
+            return await _sync_locked(portfolio_id, cfg)
+        finally:
+            _active_owners.discard(owner)
+            _active_accounts.discard(account)
+
+
+async def _sync_locked(portfolio_id: int, cfg: dict) -> dict:
     """Decrypt token, run sync, update status in DB.
 
     Returns result dict with keys: added, updated, removed_candidates, errors.

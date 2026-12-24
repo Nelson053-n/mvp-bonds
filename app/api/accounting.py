@@ -274,9 +274,11 @@ async def export_excel(portfolio_id: int, user=Depends(access)):
 async def export_journal(portfolio_id: int, user=Depends(access)):
     require_feature()
     output = io.StringIO()
+    from app.services.csv_import import csv_text
     writer = csv.writer(output)
     writer.writerow(['date', 'kind', 'item_id', 'amount_rub', 'quantity', 'source'])
     for op in storage_service.get_account_operations(portfolio_id):
-        writer.writerow([op['event_date'], op['kind'], op['item_id'], f"{op['amount_minor']/100:.2f}", op['quantity'], op['source']])
+        writer.writerow([csv_text(op['event_date']), csv_text(op['kind']), op['item_id'],
+                         f"{op['amount_minor']/100:.2f}", op['quantity'], csv_text(op['source'])])
     return StreamingResponse(iter([output.getvalue()]), media_type='text/csv',
                              headers={'Content-Disposition': 'attachment; filename=operations.csv'})

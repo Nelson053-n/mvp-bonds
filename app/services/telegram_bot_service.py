@@ -11,7 +11,9 @@ The bot is read-only: it never touches user data or the DB.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import re
 import time
 from datetime import date
 from html import escape as h
@@ -221,6 +223,33 @@ class TelegramBotService:
     def enabled(self) -> bool:
         return bool(self._resolve_token())
 
+    def link_digest(self, nonce: str) -> str:
+        # A link issued for a previous bot configuration must stop working.
+        token = self._token or self._resolve_token()
+        identity = settings.tg_bot_username.casefold()
+        return hmac.digest(token.encode(), f"{identity}:{nonce}".encode(), "sha256").hex()
+
+    async def verified_link_name(self) -> str | None:
+        """Check the effective polling identity before issuing a recovery link."""
+        token = self._resolve_token()
+        if not token or (self._token and self._token != token):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=8, transport=telegram_transport(),
+                                         follow_redirects=False, trust_env=False) as client:
+                response = await client.get(_API.format(token=token, method="getMe"))
+                data = response.json()
+                bot = data["result"]
+                name = bot["username"]
+                if (response.status_code == 200 and data["ok"] and bot["is_bot"]
+                        and re.fullmatch(r"[a-zA-Z0-9_]{5,32}", name)
+                        and name.casefold() == settings.tg_bot_username.casefold()
+                        and self._resolve_token() == token):
+                    return name
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
     async def _call(self, client: httpx.AsyncClient, method: str, **payload):
         url = _API.format(token=self._token, method=method)
         # getUpdates на проде падал ReadError('') через 0.1с — раньше, чем
@@ -364,7 +393,9 @@ class TelegramBotService:
             logger.info("tg_link_failed: reason=not_private chat_id=%s type=%s", chat_id, chat.get("type"))
             await self._send(client, chat_id, "Подключение работает только в личном чате с ботом.")
             return
-        user_id = storage_service.consume_tg_link_nonce(nonce, int(time.time())) if nonce else None
+        user_id = None
+        if nonce and (not self._token or self._token == self._resolve_token()):
+            user_id = storage_service.consume_tg_link_nonce(self.link_digest(nonce), int(time.time()))
         if user_id is None:
             # Неудачи тоже видны в логе: 13.10 привязка у пользователя не
             # подтвердилась, и по логу нельзя было понять — не нажал Start или

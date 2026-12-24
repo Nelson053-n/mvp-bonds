@@ -6,6 +6,17 @@ from fastapi import HTTPException
 from app.services.storage_service import storage_service
 
 
+def csv_text(value: str) -> str:
+    """Keep spreadsheet applications from evaluating user-supplied text."""
+    for char in value or "":
+        if char.isspace() or ord(char) < 32 or char in "\ufeff\u200b":
+            continue
+        if char in "=+-@＝＋－＠":
+            return "'" + value
+        break
+    return value
+
+
 def bounded_rows(text: str, uid: int) -> list[dict]:
     if not storage_service.check_rate_limit(f"csv:{uid}", 60, 3):
         raise HTTPException(429, "Повторите импорт через минуту")

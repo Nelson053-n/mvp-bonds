@@ -83,6 +83,15 @@ class TBankError(Exception):
         super().__init__(message)
 
 
+_HISTORY_SECONDS = 90
+_HISTORY_PAGES = 12
+_HISTORY_BYTES = 16 * 1024 * 1024
+
+
+class HistoryLimit(TBankError):
+    pass
+
+
 class DuplicateCoupon(TBankError):
     pass
 
@@ -245,6 +254,15 @@ class TBankService:
         for attempt in range(_RETRY_ATTEMPTS):
             try:
                 client = _get_client()
+                if url == _OPERATIONS_URL:
+                    async with client.stream("POST", url, json=payload, headers=self._headers,
+                                             timeout=timeout) as response:
+                        data = bytearray()
+                        async for chunk in response.aiter_bytes(chunk_size=65536):
+                            if len(data) + len(chunk) > _HISTORY_BYTES:
+                                raise HistoryLimit("Превышен лимит объёма истории. Портфель не изменён.")
+                            data.extend(chunk)
+                        return httpx.Response(response.status_code, content=bytes(data))
                 return await client.post(
                     url, json=payload, headers=self._headers, timeout=timeout
                 )
@@ -333,13 +351,26 @@ class TBankService:
         payload = {"accountId": account_id, "from": from_date, "to": to_date,
                    "state": "OPERATION_STATE_EXECUTED", "limit": 1000, "withoutTrades": False}
         cursors, ids = set(), set()
+        deadline = asyncio.get_running_loop().time() + _HISTORY_SECONDS
+        remaining = _HISTORY_BYTES
         out: list[dict] = []
         while True:
-            resp = await self._post(_OPERATIONS_URL, payload, timeout=30)
+            if len(cursors) >= _HISTORY_PAGES:
+                raise HistoryLimit("Превышен лимит страниц истории. Портфель не изменён.")
+            try:
+                resp = await asyncio.wait_for(self._post(_OPERATIONS_URL, payload, timeout=30),
+                                              deadline - asyncio.get_running_loop().time())
+            except asyncio.TimeoutError as exc:
+                raise HistoryLimit("Истекло время загрузки истории. Портфель не изменён.") from exc
             self._check_response(resp)
+            remaining -= len(resp.content)
+            if remaining < 0:
+                raise HistoryLimit("Превышен лимит объёма истории. Портфель не изменён.")
             page = resp.json()
             if not isinstance(page.get("items"), list) or (cursors and not page["items"]):
                 raise TBankError("Нет списка операций Т-Банка")
+            if len(page["items"]) > payload["limit"]:
+                raise HistoryLimit("Некорректный размер страницы истории")
             for op in page["items"]:
                 if (op.get("type") == "OPERATION_TYPE_COUPON" and op.get("id") in ids
                         and op.get("brokerAccountId") == account_id):
@@ -360,7 +391,12 @@ class TBankService:
                         raise TBankError("Invalid coupon identity or date")
                     op["coupon_currency"] = op["payment"]["currency"].lower()
                     op["coupon_minor"] = _coupon_minor(op["payment"])
-                out.append({**op, "operation_type": op["type"], "payment": _money_value(op.get("payment"))})
+                # Retain only fields needed for matching fills and coupon accounting.
+                row = {k: op[k] for k in ("id", "figi", "ticker", "date", "instrumentType", "quantity",
+                                         "quantityRest", "quantityDone", "tradesInfo", "coupon_currency",
+                                         "coupon_minor") if k in op}
+                row.update(operation_type=op["type"], payment=_money_value(op.get("payment")))
+                out.append(row)
             if page.get("hasNext") is False:
                 return out
             cursor = page.get("nextCursor")
@@ -492,6 +528,8 @@ class TBankService:
                 if op.get("ticker"):
                     journal_figis[op["ticker"].upper()].add(op.get("figi"))
             totals = self._operations_to_coupons_and_buys(operations)
+        except HistoryLimit:
+            raise
         except Exception as exc:
             if isinstance(exc, DuplicateCoupon):
                 check = "duplicate"

@@ -98,6 +98,9 @@ async def test_report(broker, client, auth_headers, monkeypatch, rebuy):
         total = await report(stage)
         assert total == 1000
 
+    # Begin a fresh manual sync window after the six initial requests.
+    with b.db._connect() as conn:
+        conn.execute("DELETE FROM rate_limits WHERE key LIKE 'broker-sync%'")
     # A genuinely new receipt and a replay of just that operation.
     b.journal["items"] = [op(t, "COUPON", -1, 50)]
     for stage in ["delta", "delta-repeat"]:

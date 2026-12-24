@@ -383,10 +383,14 @@ async def create_telegram_link(payload: RecoveryChange, current_user: dict = Dep
             detail="Слишком много попыток. Попробуйте позже",
         )
     await _verify_owner(current_user["sub"], payload)
+    from app.services.telegram_bot_service import telegram_bot_service
+    bot_name = await telegram_bot_service.verified_link_name()
+    if not bot_name:
+        raise HTTPException(503, "Не удалось подтвердить Telegram-бота. Попробуйте позже.")
     nonce = secrets.token_urlsafe(16)
     storage_service.create_tg_link_nonce(
-        current_user["sub"], nonce, int(time.time()) + _TG_LINK_TTL)
-    return {"url": f"https://t.me/{settings.tg_bot_username}?start=link_{nonce}"}
+        current_user["sub"], telegram_bot_service.link_digest(nonce), int(time.time()) + _TG_LINK_TTL)
+    return {"url": f"https://t.me/{bot_name}?start=link_{nonce}"}
 
 
 @router.get("/me/telegram/link/status")

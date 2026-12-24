@@ -77,14 +77,17 @@ def test_payment_claim_rolled_back_if_grant_fails(monkeypatch) -> None:
     uid = storage_service.create_user("fu_pay", "x")
     pay = {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "status": "succeeded",
            "metadata": {"user_id": str(uid), "plan": "month"}}
-    real = storage_service.set_user_pro
-
-    def fail(*a, **k):
-        raise RuntimeError("database is locked")
-    monkeypatch.setattr(storage_service, "set_user_pro", fail)
-    with pytest.raises(RuntimeError):
-        billing._grant_pro_from_payment(pay)
-    monkeypatch.setattr(storage_service, "set_user_pro", real)
+    import sqlite3
+    pay["amount"] = {"currency": "RUB", "value": str(billing.yookassa_service.PLANS["month"][0])}
+    with storage_service._connect() as conn:
+        conn.execute("""CREATE TRIGGER fail_pro BEFORE UPDATE OF pro_until ON users
+                        BEGIN SELECT RAISE(ABORT,'synthetic failure'); END""")
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            billing._grant_pro_from_payment(pay)
+    finally:
+        with storage_service._connect() as conn:
+            conn.execute("DROP TRIGGER fail_pro")
     before = storage_service.get_user_by_id(uid)["pro_until"]
     assert billing._grant_pro_from_payment(pay) is True       # повтор уведомления проходит
     assert storage_service.get_user_by_id(uid)["pro_until"] != before
@@ -119,8 +122,10 @@ async def test_non_auth_422_keeps_default_format(client, auth_headers) -> None:
     assert r.status_code == 422 and isinstance(r.json()["detail"], list)
 
 
-async def test_link_status_pending_until_bot_consumes(client) -> None:
+async def test_link_status_pending_until_bot_consumes(client, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
     from app.services.telegram_bot_service import TelegramBotService
+    monkeypatch.setattr(TelegramBotService, "verified_link_name", AsyncMock(return_value="bondinfoai_bot"))
     uid, h, _ = await _user(client, "fu_link")
     storage_service.update_user_tg_chat_id(uid, "111")   # уже был привязан
     url = (await client.post("/auth/me/telegram/link", json={"current_password":"secret12"}, headers=h)).json()["url"]
