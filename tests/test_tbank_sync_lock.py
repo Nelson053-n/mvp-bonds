@@ -84,11 +84,11 @@ async def test_concurrent_do_sync_one_second_is_skipped(
     _GatedTBankService.release = asyncio.Event()
 
     # Sync #1 acquires the lock and blocks inside sync_portfolio.
-    first = asyncio.create_task(tbank_sync_service.do_sync_one(pid, CFG))
+    first = asyncio.create_task(tbank_sync_service.do_sync_one(pid, CFG, source="auto"))
     await asyncio.wait_for(_GatedTBankService.started.wait(), timeout=5)
 
     # Sync #2 runs while #1 holds the lock → must be skipped, never reaching sync_portfolio.
-    second = await tbank_sync_service.do_sync_one(pid, CFG)
+    second = await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
     assert second["skipped"] is True
     assert second["added"] == 0
 
@@ -121,7 +121,7 @@ async def test_lock_released_after_sync_error(
     monkeypatch.setattr(tbank_sync_service, "TBankService", _Boom)
 
     with pytest.raises(RuntimeError):
-        await tbank_sync_service.do_sync_one(pid, CFG)
+        await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
 
     assert storage_service.acquire_sync_lock(pid, 9999, 600) is True
     storage_service.release_sync_lock(pid)

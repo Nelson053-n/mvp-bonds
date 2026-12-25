@@ -13,7 +13,8 @@ def _cfg(pid, err=None):
 def cycle_env(monkeypatch):
     calls = []
 
-    async def fake_sync(pid, cfg):
+    async def fake_sync(pid, cfg, *, source):
+        assert source == "auto"
         calls.append(pid)
 
     state = {"cfgs": []}

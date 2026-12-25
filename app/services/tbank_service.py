@@ -489,6 +489,7 @@ class TBankService:
         account_id: str,
         bonds_only: bool,
         storage: "StorageService",
+        *, source: str = "unknown",
     ) -> dict:
         """Sync unambiguous positions. Only a reconciled full exit can close a row."""
         from app.services.cache_service import cache_service
@@ -663,8 +664,8 @@ class TBankService:
         removed_candidates = sorted({i["ticker"] for i in missing})
 
         logger.info(
-            "AUDIT tbank_sync: portfolio_id=%d added=%d updated=%d removed=%d removed_candidates=%d errors=%d",
-            portfolio_id, added, updated, removed, len(removed_candidates), len(errors),
+            "AUDIT tbank_sync: portfolio_id=%d added=%d updated=%d removed=%d removed_candidates=%d errors=%d source=%s",
+            portfolio_id, added, updated, removed, len(removed_candidates), len(errors), source,
         )
 
         return {

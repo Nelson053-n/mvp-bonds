@@ -135,7 +135,7 @@ _active_owners: set[int] = set()
 _active_accounts: set[str] = set()
 
 
-async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
+async def do_sync_one(portfolio_id: int, cfg: dict, *, source: str) -> dict:
     owner = cfg.get("user_id")
     if owner is None:
         portfolio = storage_service.get_portfolio(portfolio_id)
@@ -143,17 +143,19 @@ async def do_sync_one(portfolio_id: int, cfg: dict) -> dict:
     account = cfg["tbank_account_id"]
     if _slots.locked() or owner in _active_owners or account in _active_accounts:
         return {"skipped": True, "added": 0, "updated": 0, "removed_candidates": [], "errors": []}
+    if source not in ("auto", "manual"):
+        raise ValueError("Invalid T-Bank sync source")
     async with _slots:
         _active_owners.add(owner)
         _active_accounts.add(account)
         try:
-            return await _sync_locked(portfolio_id, cfg)
+            return await _sync_locked(portfolio_id, cfg, source=source)
         finally:
             _active_owners.discard(owner)
             _active_accounts.discard(account)
 
 
-async def _sync_locked(portfolio_id: int, cfg: dict) -> dict:
+async def _sync_locked(portfolio_id: int, cfg: dict, *, source: str) -> dict:
     """Decrypt token, run sync, update status in DB.
 
     Returns result dict with keys: added, updated, removed_candidates, errors.
@@ -179,6 +181,7 @@ async def _sync_locked(portfolio_id: int, cfg: dict) -> dict:
             account_id=cfg["tbank_account_id"],
             bonds_only=cfg["bonds_only"],
             storage=storage_service,
+            source=source,
         )
 
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -222,8 +225,11 @@ async def _sync_locked(portfolio_id: int, cfg: dict) -> dict:
         raise
     finally:
         try:
+            logger.info("AUDIT coupon_check: portfolio_id=%d source=%s sync_status=%s status=%s notification=%s",
+                        portfolio_id, source, sync_status, status, notification)
             storage_service.save_coupon_history(
                 portfolio_id, datetime.now(timezone.utc).isoformat(), status, sync_status, counts, notification,
+                source=source,
             )
         except Exception:
             logger.exception("Cannot save coupon history for portfolio_id=%d", portfolio_id)

@@ -185,20 +185,20 @@ class CouponJournalMixin:
             conn.execute("UPDATE coupon_checks SET notified=1 WHERE portfolio_id=? AND account_id=? AND checked_at=?",
                          (pid, account, now))
 
-    def save_coupon_history(self, pid, when, status, sync_status, counts, notification):
+    def save_coupon_history(self, pid, when, status, sync_status, counts, notification, *, source):
         with self._connect() as conn:
             conn.execute("""
                 INSERT INTO coupon_history
-                (portfolio_id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification)
-                VALUES (?,?,?,?,?,?,?,?)
+                (portfolio_id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification,source)
+                VALUES (?,?,?,?,?,?,?,?,?)
             """, (pid, when, status, sync_status, counts.get("mismatches"), counts.get("duplicates"),
-                  counts.get("possible_duplicates"), notification))
+                  counts.get("possible_duplicates"), notification, source))
 
     def coupon_history(self, pid, before=None):
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("""
-                SELECT id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification
+                SELECT id,checked_at,status,sync_status,mismatches,duplicates,possible_duplicates,notification,source
                 FROM coupon_history WHERE portfolio_id=? AND id<?
                 ORDER BY id DESC LIMIT 21
             """, (pid, before if before is not None else 2**63-1)).fetchall()

@@ -35,7 +35,7 @@ def _fail_with(monkeypatch, exc: Exception) -> None:
 
 async def _sync(pid: int) -> None:
     with pytest.raises(Exception):
-        await tbank_sync_service.do_sync_one(pid, CFG)
+        await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
 
 
 async def test_ok_to_error_sends_once(setup, monkeypatch):
@@ -50,6 +50,7 @@ async def test_ok_to_error_sends_once(setup, monkeypatch):
     assert "504" not in text and "bot-token" not in text
     await _sync(pid)
     rows = storage_service.coupon_history(pid)["items"]
+    assert all(row["source"] == "auto" for row in rows)
     assert [row["notification"] for row in rows] == ["suppressed", "sync_sent"]
     assert all(row["status"] == "unavailable" and row["sync_status"] == "error" for row in rows)
 
@@ -77,8 +78,8 @@ async def test_ok_to_ok_silent(setup, monkeypatch):
     async def ok(self, **kw):
         return {"added": 0, "updated": 0, "removed_candidates": [], "errors": []}
     monkeypatch.setattr(tbank_sync_service.TBankService, "sync_portfolio", ok)
-    await tbank_sync_service.do_sync_one(pid, CFG)
-    await tbank_sync_service.do_sync_one(pid, CFG)
+    await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
+    await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
     assert send.await_count == 0
 
 
@@ -105,6 +106,6 @@ async def test_send_failure_does_not_break_sync(setup, monkeypatch):
     send.side_effect = RuntimeError("telegram down")
     _fail_with(monkeypatch, TBankError("Ошибка Т-Банк API: 504"))
     with pytest.raises(TBankError):  # исходная ошибка, не RuntimeError
-        await tbank_sync_service.do_sync_one(pid, CFG)
+        await tbank_sync_service.do_sync_one(pid, CFG, source="auto")
     assert send.await_count == 1
     assert storage_service.get_sync_config(pid)["last_sync_error"]

@@ -282,7 +282,7 @@ async def _tbank_sync_cycle(skipped: dict[int, int]) -> None:
                 skipped[pid] = 0
             else:
                 skipped.pop(pid, None)
-            await do_sync_one(pid, cfg)
+            await do_sync_one(pid, cfg, source="auto")
         except Exception:
             logger.exception("tbank_sync_loop: sync failed for portfolio_id=%s", pid)
 

@@ -311,7 +311,8 @@ async def test_coupon_projection_mismatch_and_repair(broker, monkeypatch):
     assert (await b.sync())["coupon_status"] == "ok"
 
 
-async def test_history_api(broker, client, auth_headers):
+async def test_history_api(broker, client, auth_headers, caplog):
+    caplog.set_level("INFO")
     b = broker
     path = "/tbank/sync/coupon-history"
 
@@ -326,11 +327,14 @@ async def test_history_api(broker, client, auth_headers):
     row, = (await get())["items"]
     assert row["checked_at"] and row["status"] == row["sync_status"] == "ok"
     assert row["mismatches"] == row["duplicates"] == row["possible_duplicates"] == 0
+    assert row["source"] == "manual"
+    for event in ("AUDIT tbank_sync:", "AUDIT coupon_check:"):
+        assert any(event in msg and "source=manual" in msg for msg in caplog.messages)
     assert row["notification"] == "none"
     assert not {"account_id", "portfolio_id", "token", "chat_id"} & row.keys()
     assert (await client.get(path, params={"portfolio_id": b.pid})).status_code in (401, 403)
     for _ in range(20):
-        b.db.save_coupon_history(b.pid, row["checked_at"], "unavailable", "error", {}, "failed")
+        b.db.save_coupon_history(b.pid, row["checked_at"], "unavailable", "error", {}, "failed", source="auto")
     page = await get()
     assert page["more"] and len(page["items"]) == 20
     assert page["items"][0]["duplicates"] is None
@@ -338,3 +342,18 @@ async def test_history_api(broker, client, auth_headers):
     with pytest.raises(tbank.HTTPException) as exc:
         await tbank.coupon_history(tbank.Response(), b.pid, None, {"sub": -1})
     assert exc.value.status_code == 403
+
+
+def test_history_source_migration_preserves_old_rows():
+    import sqlite3
+    from app.services.storage_service import storage_service
+
+    with sqlite3.connect(":memory:") as conn:
+        storage_service._migration_v22(conn)
+        conn.execute("""INSERT INTO coupon_history(portfolio_id, checked_at, status, sync_status, notification)
+                        VALUES(1, 'before', 'unavailable', 'error', 'none')""")
+        for _ in range(2):
+            storage_service._migration_v26(conn)
+        assert conn.execute("SELECT checked_at, source, mismatches FROM coupon_history").fetchall() == [
+            ("before", "unknown", None)
+        ]

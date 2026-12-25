@@ -92,7 +92,7 @@ async def test_success_records_no_error(portfolio_id, status_spy, monkeypatch) -
     result = {"added": 2, "updated": 1, "removed_candidates": [], "errors": []}
     monkeypatch.setattr(tbank_sync_service, "TBankService", _fake_tbank(result=result))
 
-    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     assert out == result
     assert len(status_spy["status"]) == 1
@@ -111,7 +111,7 @@ async def test_removed_candidates_written_and_parsed_back(
     result = {"added": 0, "updated": 0, "removed_candidates": candidates, "errors": []}
     monkeypatch.setattr(tbank_sync_service, "TBankService", _fake_tbank(result=result))
 
-    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     assert out["removed_candidates"] == candidates
     _pid, _at, err = status_spy["status"][0]
@@ -128,7 +128,7 @@ async def test_auth_error_disables_sync_and_reraises(
     monkeypatch.setattr(tbank_sync_service, "TBankService", _fake_tbank(exc=exc))
 
     with pytest.raises(TBankError):
-        await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+        await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     _pid, _at, err = status_spy["status"][0]
     assert err == "Неверный токен (401 Unauthorized)"
@@ -143,7 +143,7 @@ async def test_non_auth_tbank_error_keeps_sync_enabled(
     monkeypatch.setattr(tbank_sync_service, "TBankService", _fake_tbank(exc=exc))
 
     with pytest.raises(TBankError):
-        await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+        await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     _pid, _at, err = status_spy["status"][0]
     assert err == "MOEX недоступен"
@@ -161,7 +161,7 @@ async def test_generic_exception_truncates_and_reraises(
     )
 
     with pytest.raises(RuntimeError):
-        await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+        await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     _pid, _at, err = status_spy["status"][0]
     assert err == "x" * 500
@@ -182,7 +182,7 @@ async def test_lock_held_returns_skipped_without_syncing(
 
     monkeypatch.setattr(tbank_sync_service, "TBankService", _boom)
 
-    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG)
+    out = await tbank_sync_service.do_sync_one(portfolio_id, CFG, source="auto")
 
     assert out == {
         "skipped": True,
