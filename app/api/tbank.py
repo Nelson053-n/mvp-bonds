@@ -268,7 +268,7 @@ async def tbank_sync_enable(
     result: dict = {}
     sync_error: str | None = None
     try:
-        result = await do_sync_one(payload.portfolio_id, cfg)
+        result = await do_sync_one(payload.portfolio_id, cfg, source="manual")
     except TBankError as exc:
         sync_error = exc.message
     except Exception as exc:
@@ -403,7 +403,7 @@ async def tbank_sync_now(
 
     _charge_sync(user_id)
     try:
-        result = await do_sync_one(payload.portfolio_id, cfg)
+        result = await do_sync_one(payload.portfolio_id, cfg, source="manual")
     except TBankError as exc:
         raise HTTPException(status_code=400, detail=exc.message) from exc
     except Exception as exc:

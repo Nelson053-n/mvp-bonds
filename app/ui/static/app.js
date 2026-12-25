@@ -4640,7 +4640,9 @@
               card.style.cssText = 'font-size:13px;line-height:1.6;padding:10px 0;border-bottom:1px solid #8884';
               const title = document.createElement('strong');
               const sync = {ok:'', partial:' · Частичная синхронизация', error:' · Ошибка синхронизации'};
-              title.textContent = new Date(row.checked_at).toLocaleString('ru-RU') + ' · ' +
+              const source = row.source === 'auto' ? 'Автоматически' :
+                row.source === 'manual' ? 'Вручную' : 'Источник неизвестен';
+              title.textContent = new Date(row.checked_at).toLocaleString('ru-RU') + ' · ' + source + ' · ' +
                 (checkLabels[row.status] || 'Неизвестно') + (sync[row.sync_status] || '');
               const details = document.createElement('div');
               // Import stops on the first conflict or repeated broker operation.
