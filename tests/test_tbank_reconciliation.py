@@ -579,3 +579,72 @@ async def test_backfill_on_new_connection(broker):
     r = await b.request("enable", account_id="account", token="test-only-placeholder", bonds_only=True)
     assert r.status_code == 200 and r.json()["ok"]
     assert b.db.redemption_profit(b.pid) == 998 and b.db.closed_coupon_total(b.pid) == 48
+
+
+@pytest.mark.parametrize("case", ["closed", "partial", "rebuy", "amort", "fee", "usd", "missing"])
+async def test_sales_replay(broker, client, auth_headers, case):
+    b = broker
+    def cash(value):
+        return dict(currency="usd" if case == "usd" else "rub", units=str(value))
+    def order(kind, hours, qty, amount):
+        return trade(kind, hours, qty, assetUid="uid", payment=cash(amount), commission=cash(-1))
+    buy = order("BUY", -9, 10, -9000)
+    sale = order("SELL", -3, 10, 9900)
+    ops = [buy, sale]
+    profit = 898
+    if case == "partial":
+        buy.update(quantity="20", quantityDone="20", payment=cash(-18000))
+        buy['tradesInfo']['trades'][0]['quantity'] = '20'
+        profit = 898.5
+    if case in ("partial", "rebuy"):
+        b.snapshot['positions'].append(position("A"))
+    if case == "rebuy":
+        ops.append(order("BUY", -1, 10, -9000))
+    if case == "amort":
+        ops.append(trade("BOND_REPAYMENT", -5, 0, assetUid="uid", payment=cash(100)))
+        profit += 100
+    if case == "fee":
+        ops.append(trade("BROKER_FEE", -2, 0, assetUid="uid", parentOperationId=sale["id"], payment=cash(-1)))
+    if case == "missing":
+        del buy["commission"]
+    b.journal["items"] = ops[::-1]
+    for _ in range(2):
+        assert (await b.sync())["ok"]
+    url = f"/tbank/sync/sales?portfolio_id={b.pid}"
+    assert (await client.get(url)).status_code in (401, 403)
+    result = await client.get(url, headers=auth_headers)
+    assert result.status_code == 200
+    row, = result.json()["items"]
+    assert row["profit"] == profit + (case == "missing")
+    assert bool(row["warning"]) == (case == "missing")
+    assert b.db.sales_profit(b.pid) == (0 if case in ("usd", "missing") else profit)
+    assert (await client.get(f"/portfolios/{b.pid}/table", headers=auth_headers)).json()["sales_profit"] == b.db.sales_profit(b.pid)
+
+
+async def test_sales_scope_replay_and_truncated_history(broker, client, auth_headers):
+    b = broker
+    b.journal['items'] = [
+        trade('SELL', -2, payment=dict(units='105', currency='rub'), commission=dict(units='-1', currency='rub')),
+        trade('BUY', -4, payment=dict(units='-90', currency='rub'), commission=dict(units='-1', currency='rub')),
+    ]
+    assert (await b.sync())['ok']
+    assert b.db.sales_profit(b.pid) == 13
+    b.journal['items'].pop()
+    assert not (await b.sync())['ok']
+    assert b.db.sales_profit(b.pid) == 13
+    b.db.upsert_sync_config(b.pid, 'fake', 'test', 'other', True)
+    assert b.db.sales_history(b.pid) == []
+
+
+def test_sales_exclude_redemption_and_handle_uncertainty():
+    from app.services.tbank_sales import sale_history
+    def op(kind, units, hours, figi):
+        return dict(trade(kind, hours, figi=figi, assetUid='shared'),
+                    operation_type='OPERATION_TYPE_' + kind, cash_flow=dict(units=units, currency='rub'),
+                    commission=dict(units='-1', currency='rub'))
+    entries = [op("SELL", 500, -1, 'market'), op("BUY", -480, -2, 'placement')]
+    assert sale_history(entries, [], {"A"}) == []
+    assert sale_history(entries, [], set())[0]['profit'] == 18
+    assert sale_history(entries, [dict(position("A"), figi="market")], set())[0]['profit'] is None
+    entries[1]["cash_flow"]["currency"] = "usd"
+    assert sale_history(entries, [], set())[0]['profit'] is None

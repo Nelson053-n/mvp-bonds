@@ -278,6 +278,23 @@
           </div>
         </div>
 
+        <details id="sold-securities" class="card" hidden style="padding:0">
+          <summary style="padding:16px;cursor:pointer;font-weight:600">Проданные бумаги <span id="sold-count"></span></summary>
+          <div style="padding:0 16px 14px;font-size:12px;color:var(--text-muted)">
+            За всё время по счёту, до налогов. Себестоимость по средней цене с НКД, комиссиями покупки и амортизацией.
+            Купоны и дивиденды в итог продаж не входят. Продажи перед погашением учтены в разделе погашений.
+            В полную прибыль входят только подтверждённые рублёвые результаты по выбранным типам бумаг.
+            Суммы без подтверждённой комиссии предварительные.
+          </div>
+          <div class="table-wrap" style="max-height:360px;overflow:auto">
+            <table class="data-table" style="width:100%;white-space:nowrap">
+              <thead><tr><th>Бумага</th><th>Последняя продажа</th><th>Продано, шт.</th><th>Осталось</th>
+                <th>Валюта</th><th>Себестоимость</th><th>Выручка</th><th>Комиссия продажи</th><th>Итог</th><th>Учёт</th></tr></thead>
+              <tbody id="sold-rows"></tbody>
+            </table>
+          </div>
+        </details>
+
         <details id="redeemed-bonds" class="card" hidden style="padding:0">
           <summary style="padding:16px;cursor:pointer;font-weight:600">Погашенные облигации <span id="redeemed-count"></span></summary>
           <div style="padding:0 16px 14px;font-size:12px;color:var(--text-muted)">
@@ -1783,7 +1800,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=185"></script>
+    <script src="/static/app.js?v=186"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

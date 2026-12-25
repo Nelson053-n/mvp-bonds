@@ -74,7 +74,7 @@
 
       // ── STATE ────────────────────────────────────────────────────
       let tableRows = [];
-      let closedCoupons = 0, redemptionProfit = 0;
+      let closedCoupons = 0, redemptionProfit = 0, salesProfit = 0;
       let sortState = { key: null, direction: 'asc' };
       let portfolioId = null;
       let portfolios = [];
@@ -356,7 +356,7 @@
           if (!raw) return false;
           const p = JSON.parse(raw);
           if (!Array.isArray(p) || p.length === 0) return false;
-          closedCoupons = 0; redemptionProfit = 0; tableRows = p; return true;
+          closedCoupons = 0; redemptionProfit = 0; salesProfit = 0; tableRows = p; return true;
         } catch { return false; }
       }
       function getLastSyncTimestamp() {
@@ -420,7 +420,7 @@
       }
       // True if the portfolio has full-profit data (T-Bank synced: НКД + coupons).
       function portfolioSupportsFull() {
-        try { return closedCoupons > 0 || redemptionProfit !== 0 || !!window._manualAccountState?.enabled || !!window._allHasManualAccounting || (tableRows || []).some(r => r.full_profit !== null && r.full_profit !== undefined); }
+        try { return closedCoupons > 0 || redemptionProfit !== 0 || salesProfit !== 0 || !!window._manualAccountState?.enabled || !!window._allHasManualAccounting || (tableRows || []).some(r => r.full_profit !== null && r.full_profit !== undefined); }
         catch(e) { return false; }
       }
       function _tProfit(key, fallback) {
@@ -637,9 +637,9 @@
         const totalProfit  = rows.reduce((s, r) => s + Number(r.profit || 0), 0);
         const totalInvested = rows.reduce((s, r) => s + Number(r.purchase_price || 0) * Number(r.quantity || 0), 0);
         // Closed receipts have no position row. Add them only to the full result.
-        const totalFullProfit = closedCoupons + redemptionProfit + rows.reduce((s, r) => s + Number((r.full_profit ?? r.profit) || 0), 0);
+        const totalFullProfit = closedCoupons + redemptionProfit + salesProfit + rows.reduce((s, r) => s + Number((r.full_profit ?? r.profit) || 0), 0);
         const totalRealizedCoupons = closedCoupons + rows.reduce((s, r) => s + Number(r.realized_coupons || 0), 0);
-        const hasFullData = closedCoupons > 0 || redemptionProfit !== 0 || rows.some(r => r.full_profit !== null && r.full_profit !== undefined);
+        const hasFullData = closedCoupons > 0 || redemptionProfit !== 0 || salesProfit !== 0 || rows.some(r => r.full_profit !== null && r.full_profit !== undefined);
         // Day P&L: sum across rows that have day_profit. Day base = sum of prev_close_value
         // ONLY for those same rows (so the percentage uses a comparable denominator).
         let dayProfit = 0, dayBase = 0, dayCount = 0;
@@ -699,7 +699,7 @@
 
         const cashRub = Number(window.cashTotalRub || 0);
         const manualState = !isAllMode ? window._manualAccountState : null;
-        const isEmpty = tableRows.length === 0 && !closedCoupons && !redemptionProfit && cashRub === 0 && !manualState?.enabled;
+        const isEmpty = tableRows.length === 0 && !closedCoupons && !redemptionProfit && !salesProfit && cashRub === 0 && !manualState?.enabled;
 
         const n = tableRows.length;
         const posSuffix = n === 1 ? t('stat.sub.pos1') : n < 5 ? t('stat.sub.pos2') : t('stat.sub.pos5');
@@ -744,6 +744,7 @@
           const aciTotal = tableRows.reduce((s, r) => s + (Number(r.aci || 0) * Number(r.quantity || 0)), 0);
           const parts = [];
           if (realizedCoupons > 0) parts.push('купоны: ' + realizedCoupons.toLocaleString('ru', { maximumFractionDigits: 2 }) + ' ₽');
+          if (useFull && salesProfit) parts.push('продажи: ' + salesProfit.toLocaleString('ru', { maximumFractionDigits: 2 }) + ' ₽');
           if (useFull && redemptionProfit) parts.push('погашения без купонов: ' + redemptionProfit.toLocaleString('ru', { maximumFractionDigits: 2 }) + ' ₽');
           if (aciTotal > 0) parts.push('НКД: ' + Math.round(aciTotal).toLocaleString('ru') + ' ₽');
           const breakdown = parts.length
@@ -3733,7 +3734,7 @@
         tableBody.innerHTML = '';
 
         // Show portfolio wizard if empty
-        if (rows.length === 0 && !closedCoupons && !redemptionProfit && !isReadOnly && !window._manualAccountState?.enabled && !window._allHasManualAccounting) {
+        if (rows.length === 0 && !closedCoupons && !redemptionProfit && !salesProfit && !isReadOnly && !window._manualAccountState?.enabled && !window._allHasManualAccounting) {
           setEmptyState(true);
           const tr = document.createElement('tr');
           const td = document.createElement('td');
@@ -4025,7 +4026,7 @@
         // Cash + autosync badge — independent of rows count
         updateCashWidget(portfolioId);
 
-        if (rows.length === 0 && !closedCoupons && !redemptionProfit) { setEmptyState(true); drawMonthlyChart(tableRows); return; }
+        if (rows.length === 0 && !closedCoupons && !redemptionProfit && !salesProfit) { setEmptyState(true); drawMonthlyChart(tableRows); return; }
 
         // ── Summary row ──
         const summary = calculateSummary(rows);
@@ -4238,6 +4239,39 @@
         }
       }
 
+      let salesRequest = 0;
+      async function loadSales(pid) {
+        const seq = ++salesRequest;
+        if (!pid || isAllMode || isReadOnly) return;
+        const resp = await apiFetch('/tbank/sync/sales?portfolio_id=' + encodeURIComponent(pid), {cache:'no-store'});
+        if (!resp.ok) return;
+        const {items} = await resp.json();
+        if (seq !== salesRequest || portfolioId !== pid || isAllMode || isReadOnly || !items.length) return;
+        const body = document.getElementById('sold-rows');
+        const money = new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2, maximumFractionDigits:2});
+        let pending = 0;
+        for (const row of items) {
+          const tr = body.insertRow();
+          const label = tr.insertCell();
+          label.textContent = row.ticker;
+          label.title = row.name;
+          tr.insertCell().textContent = new Date(row.date).toLocaleDateString('ru-RU', {timeZone:'Europe/Moscow'});
+          tr.insertCell().textContent = row.quantity ?? '—';
+          tr.insertCell().textContent = row.remaining ?? '—';
+          tr.insertCell().textContent = row.currency.toUpperCase();
+          for (const field of ['cost','proceeds','fees','profit']) {
+            const td = tr.insertCell();
+            td.textContent = (row[field] == null || (field === 'fees' && row.warning)) ? '—' : money.format(row[field]);
+            td.style.textAlign = 'right';
+            if (field === 'profit' && row.included) td.className = row.profit >= 0 ? 'positive' : 'negative';
+          }
+          if (row.warning) pending++;
+          tr.insertCell().textContent = row.warning || (row.included ? 'Учтено' : row.currency === 'rub' ? 'Вне фильтра' : 'Отдельно');
+        }
+        document.getElementById('sold-count').textContent = ' · ' + items.length + (pending ? ' · требуют сверки ' + pending : '');
+        document.getElementById('sold-securities').hidden = false;
+      }
+
       let redemptionRequest = 0;
       async function loadRedemptions(pid) {
         const panel = document.getElementById('redeemed-bonds');
@@ -4275,6 +4309,9 @@
       }
 
       async function syncTableFromServer() {
+        salesRequest++;
+        document.getElementById('sold-securities').hidden = true;
+        document.getElementById('sold-rows').replaceChildren();
         redemptionRequest++;
         document.getElementById('redeemed-bonds').hidden = true;
         const scope = isAllMode ? "all" : portfolioId;
@@ -4318,6 +4355,8 @@
         if (scope !== (isAllMode ? "all" : portfolioId)) return;
         closedCoupons = Number(payload.closed_coupons || 0);
         redemptionProfit = Number(payload.redemption_profit || 0);
+        salesProfit = Number(payload.sales_profit || 0);
+        loadSales(portfolioId).catch(() => {});
         loadRedemptions(portfolioId).catch(() => {});
         if (isAllMode) { window._allHasManualAccounting = !!payload.has_manual_accounting; window._allAccountingResult = payload.accounting_result; }
         else if (window._manualAccountPortfolioId !== portfolioId) { window._manualAccountState = null; window._manualAccountPortfolioId = portfolioId; }
