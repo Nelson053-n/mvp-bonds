@@ -183,9 +183,10 @@ def _redemption(item, ops, bonds, snapshot):
             continue
         amount = _rub_minor(op["cash_flow"])
         if kind in ("BUY", "BUY_CARD", "SELL", "SELL_CARD"):
-            units = int(str(op["quantity"]))
-            if (final or units <= 0 or int(str(op["quantityDone"])) != units
-                    or int(str(op["quantityRest"])) != 0):
+            # Executed orders may have an unfilled remainder. Only fills change holdings.
+            units = int(str(op["quantityDone"]))
+            rest = int(str(op["quantityRest"]))
+            if final or units <= 0 or rest < 0 or units + rest != int(str(op["quantity"])):
                 return None
             if kind.startswith("BUY"):
                 if amount >= 0:
