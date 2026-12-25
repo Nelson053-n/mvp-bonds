@@ -278,6 +278,21 @@
           </div>
         </div>
 
+        <details id="redeemed-bonds" class="card" hidden style="padding:0">
+          <summary style="padding:16px;cursor:pointer;font-weight:600">Погашенные облигации <span id="redeemed-count"></span></summary>
+          <div style="padding:0 16px 14px;font-size:12px;color:var(--text-muted)">
+            Итог до налогов в рублях. Включены купоны, продажи и возврат номинала за вычетом покупок и комиссий.
+            Эти суммы уже учтены в полной прибыли.
+          </div>
+          <div class="table-wrap" style="max-height:360px;overflow:auto">
+            <table class="data-table" style="width:100%;white-space:nowrap">
+              <thead><tr><th>Выпуск</th><th>Погашен</th><th>Покупки</th><th>Продажи</th>
+                <th>Возврат номинала</th><th>Комиссии</th><th>Купоны</th><th>Итог, ₽</th></tr></thead>
+              <tbody id="redeemed-rows"></tbody>
+            </table>
+          </div>
+        </details>
+
         <!-- Monthly cashflow chart -->
         <div class="card" id="chart-card" style="padding: 0;">
           <div class="card-header">
@@ -1768,7 +1783,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=184"></script>
+    <script src="/static/app.js?v=185"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">

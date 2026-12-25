@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import sqlite3
@@ -135,7 +136,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 27
+    SCHEMA_VERSION = 28
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -197,6 +198,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (25, self._migration_v25),
             (26, self._migration_v26),
             (27, self._migration_v27),
+            (28, self._migration_v28),
         ]
 
         for version, migrate in migrations:
@@ -207,6 +209,13 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v28(self, conn: sqlite3.Connection) -> None:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tbank_redemptions)")}
+        for name in ("sale_minor", "name", "isin", "aliases"):
+            if name not in cols:
+                kind = "INTEGER NOT NULL DEFAULT 0" if name == "sale_minor" else "TEXT"
+                conn.execute(f"ALTER TABLE tbank_redemptions ADD COLUMN {name} {kind}")
 
     def _migration_v27(self, conn: sqlite3.Connection) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS tbank_redemptions (
@@ -2072,11 +2081,65 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             for row in rows
         ]
 
+    @staticmethod
+    def insert_redemption(conn, pid, account, record):
+        """Only attach a result to an inactive position on its original account."""
+        refs = json.loads(record["aliases"])
+        for key in refs:
+            if conn.execute("""SELECT 1 FROM portfolio_items WHERE portfolio_id=? AND source='tbank'
+                               AND deleted_at IS NULL AND (ticker=? OR figi=?)""",
+                            (pid, record["ticker"], key)).fetchone():
+                raise ValueError("Active position")
+        conn.execute("""INSERT INTO tbank_redemptions
+                     (portfolio_id,account_id,figi,ticker,operation_id,redeemed_at,cost_minor,fee_minor,
+                      principal_minor,sale_minor,isin,name,aliases)
+                     VALUES (:pid,:account,:figi,:ticker,:operation_id,:redeemed_at,:cost_minor,:fee_minor,
+                             :principal_minor,:sale_minor,:isin,:name,:aliases)""",
+                     dict(record, pid=pid, account=account))
+
+    def record_historical_redemptions(self, cfg, records):
+        pid, account = cfg["portfolio_id"], cfg["tbank_account_id"]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("""SELECT 1 FROM portfolio_sync WHERE portfolio_id=? AND tbank_account_id=?
+                                   AND sync_enabled=1 AND last_sync_at IS ?""",
+                                (pid, account, cfg["last_sync_at"])).fetchone():
+                raise ValueError("Sync changed")
+            for record in records:
+                self.insert_redemption(conn, pid, account, record)
+
+    def redeemed_tickers(self, pid, account):
+        with self._connect() as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
+
+    def redemption_history(self, pid):
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            coupons = dict(conn.execute("""SELECT e.figi, SUM(e.amount_minor) FROM tbank_coupon_events e
+                JOIN portfolio_sync s ON s.portfolio_id=e.portfolio_id AND s.tbank_account_id=e.account_id
+                WHERE e.portfolio_id=? AND e.currency='rub' GROUP BY e.figi""", (pid,)))
+            rows = conn.execute("""SELECT r.figi,r.ticker,r.isin,r.name,r.redeemed_at,r.principal_minor,
+                    r.cost_minor,r.fee_minor,r.sale_minor,r.aliases FROM tbank_redemptions r JOIN portfolio_sync s
+                    ON s.portfolio_id=r.portfolio_id AND s.tbank_account_id=r.account_id
+                    WHERE r.portfolio_id=? AND NOT EXISTS (SELECT 1 FROM portfolio_items i
+                        WHERE i.portfolio_id=r.portfolio_id AND i.figi=r.figi AND i.source='tbank'
+                        AND i.deleted_at IS NULL) ORDER BY r.redeemed_at DESC""", (pid,)).fetchall()
+        result = []
+        for figi, ticker, isin, name, date, principal, cost, fee, sales, aliases in rows:
+            received = sum(coupons.get(key, 0) for key in (json.loads(aliases) if aliases else [figi]))
+            capital = principal + sales - cost - fee
+            result.append(dict(ticker=ticker, isin=isin or ticker, name=name or ticker, date=date,
+                               principal=principal / 100, sales=sales / 100, cost=cost / 100,
+                               fees=fee / 100, coupons=received / 100, capital=capital / 100,
+                               profit=(capital + received) / 100))
+        return result
+
     def redemption_profit(self, portfolio_id: int) -> float:
         """Coupons are reported independently by closed_coupon_total."""
         with self._connect() as conn:
             minor = conn.execute("""
-                SELECT COALESCE(SUM(r.principal_minor-r.cost_minor-r.fee_minor),0)
+                SELECT COALESCE(SUM(r.principal_minor+r.sale_minor-r.cost_minor-r.fee_minor),0)
                 FROM tbank_redemptions r JOIN portfolio_sync s
                   ON s.portfolio_id=r.portfolio_id AND s.tbank_account_id=r.account_id
                 WHERE r.portfolio_id=? AND NOT EXISTS (
@@ -2118,10 +2181,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                 if changed.rowcount != 1:
                     raise ValueError("Позиция изменилась во время сверки")
                 if redemptions and item["figi"] in redemptions:
-                    conn.execute("""INSERT INTO tbank_redemptions
-                        (portfolio_id, account_id, figi, ticker, operation_id, redeemed_at,
-                         cost_minor, fee_minor, principal_minor) VALUES (?,?,?,?,?,?,?,?,?)""",
-                        (pid, cfg["tbank_account_id"], item["figi"], item["ticker"], *redemptions[item["figi"]]))
+                    self.insert_redemption(conn, pid, cfg["tbank_account_id"], redemptions[item["figi"]])
             if resolve:
                 conn.execute("UPDATE portfolio_sync SET last_sync_error=? WHERE portfolio_id=?",
                              (remaining_error, pid))

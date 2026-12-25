@@ -153,64 +153,83 @@ def _rub_minor(value: dict) -> int:
     return units * 100 + nano // 10**7
 
 
-def _redemption(item, ops, bond, snapshot):
-    """Prove one complete holding cycle. Partial sales or transfers need manual review."""
-    if (item["instrument_type"] != "bond" or bond["figi"] != item["figi"]
-            or bond["isin"] != item["ticker"] or _rub_minor(bond["nominal"]) != 0):
-        return None
+def _redemption(item, ops, bonds, snapshot):
+    """Prove a RUB redemption by replaying signed cash flows and outstanding face value."""
+    figi, ticker = item["figi"], item["ticker"]
+    bond = bonds[figi]
+    isin = bond["isin"]
     face = _rub_minor(bond["initialNominal"])
-    buys, fees, payments = {}, {}, []
-    qty = cost = 0
+    if item["instrument_type"] != "bond" or not isin or face <= 0:
+        return None
+    for key, card in bonds.items():
+        if (card["figi"] != key or card["isin"] != isin
+                or ticker not in (isin, card.get("ticker"))
+                or _rub_minor(card["initialNominal"]) != face or _rub_minor(card["nominal"]) != 0):
+            return None
+    trades, fees = {}, {}
+    qty = cost = sales = paid = final_paid = 0
     final = None
-    for op in ops:
-        kind = op["operation_type"]
+    seen = set()
+    for op in sorted(ops, key=lambda o: _instant(o["date"])):
+        kind = op["operation_type"].removeprefix("OPERATION_TYPE_")
         when = _instant(op["date"])
-        if (op.get("ticker") != item["ticker"] or op.get("instrumentType") != "bond"
-                or when >= snapshot or op["figi"] != item["figi"]):
+        if (op.get("ticker") != ticker or op.get("instrumentType") != "bond"
+                or when >= snapshot or op["figi"] not in bonds or op["id"] in seen):
             return None
-        if kind == "OPERATION_TYPE_COUPON" and op.get("coupon_currency") != "rub":
+        seen.add(op["id"])
+        if kind == "COUPON" and op.get("coupon_currency") != "rub":
             return None
-        if kind in ("OPERATION_TYPE_COUPON", "OPERATION_TYPE_BOND_TAX", "OPERATION_TYPE_TAX"):
+        if kind in ("COUPON", "BOND_TAX", "TAX"):
             continue
         amount = _rub_minor(op["cash_flow"])
-        if kind in ("OPERATION_TYPE_BUY", "OPERATION_TYPE_BUY_CARD"):
+        if kind in ("BUY", "BUY_CARD", "SELL", "SELL_CARD"):
             units = int(str(op["quantity"]))
-            if (units <= 0 or int(str(op["quantityDone"])) != units
-                    or int(str(op["quantityRest"])) != 0 or amount >= 0):
+            if (final or units <= 0 or int(str(op["quantityDone"])) != units
+                    or int(str(op["quantityRest"])) != 0):
                 return None
-            qty += units
-            cost -= amount
-            buys[op["id"]] = (when, _rub_minor(op["commission"]) if op.get("commission") else None)
-        elif kind == "OPERATION_TYPE_BROKER_FEE":
+            if kind.startswith("BUY"):
+                if amount >= 0:
+                    return None
+                qty += units
+                cost -= amount
+            else:
+                if amount <= 0 or units > qty:
+                    return None
+                qty -= units
+                sales += amount
+            trades[op["id"]] = _rub_minor(op["commission"]) if op.get("commission") else None
+        elif kind == "BROKER_FEE":
             parent = op["parentOperationId"]
             if not parent or parent in fees or amount >= 0:
                 return None
             fees[parent] = amount
-        elif kind in ("OPERATION_TYPE_BOND_REPAYMENT", "OPERATION_TYPE_BOND_REPAYMENT_FULL"):
-            if amount <= 0:
+        elif kind in ("BOND_REPAYMENT", "BOND_REPAYMENT_FULL"):
+            if amount <= 0 or qty <= 0:
                 return None
-            if kind == "OPERATION_TYPE_BOND_REPAYMENT_FULL":
-                if final:
+            if kind == "BOND_REPAYMENT":
+                # Later purchases acquire the already amortized face value.
+                per_unit, rest = divmod(amount, qty)
+                if final or rest or per_unit >= face:
                     return None
+                face -= per_unit
+            else:
                 final = op
-            payments.append((when, amount))
+                final_paid += amount
+            paid += amount
         else:
             return None
-    if not final or not buys or not fees.keys() <= buys.keys() or qty != item["quantity"]:
-        return None
-    paid = sum(amount for _, amount in payments)
-    end = _instant(final["date"])
-    if (paid != face * qty or max(t for t, _ in payments) != end
-            or max(t for t, _ in buys.values()) >= min(t for t, _ in payments)):
+    if (not final or final_paid != face * qty or not fees.keys() <= trades.keys()
+            or (item.get("quantity") is not None and qty != item["quantity"])):
         return None
     commission = 0
-    for key, (_, embedded) in buys.items():
-        # The fee commonly appears both on the buy and as a linked operation.
+    for key, embedded in trades.items():
         fee = fees.get(key, embedded)
         if fee is None or fee > 0 or (embedded is not None and embedded != fee):
             return None
         commission -= fee
-    return (final["id"], final["date"], cost, commission, paid)
+    return dict(figi=figi, ticker=ticker, operation_id=final["id"], redeemed_at=final["date"],
+                cost_minor=cost, fee_minor=commission, principal_minor=paid, sale_minor=sales,
+                isin=isin, name=bond.get("name") or ticker, aliases=json.dumps(sorted(bonds)))
 
 
 def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: datetime) -> bool:
@@ -553,11 +572,21 @@ class TBankService:
         positions = await self.get_positions(account_id)
         return self._positions_to_items(positions)
 
-    async def _verify_redemptions(self, items, journal, account_id, snapshot):
+    async def _verify_redemptions(self, items, journal, account_id, snapshot, positions, known):
         result = {}
-        candidates = [i for i in items if i["figi"] and any(
-            o["operation_type"] == "OPERATION_TYPE_BOND_REPAYMENT_FULL" for o in journal[i["figi"]])]
-        if not candidates or len(candidates) > 10:
+        groups = defaultdict(set)
+        candidates = {}
+        active = {i["ticker"]: i for i in items}
+        for figi, rows in journal.items():
+            for op in rows:
+                ticker = op.get("ticker")
+                if not ticker:
+                    continue
+                groups[ticker].add(figi)
+                if (op["operation_type"] == "OPERATION_TYPE_BOND_REPAYMENT_FULL"
+                        and op.get("instrumentType") == "bond" and ticker not in known):
+                    candidates[ticker] = dict(figi=figi, ticker=ticker, instrument_type="bond")
+        if not candidates:
             return result
         balances = await self._post(f"{_BASE}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPositions",
                                     {"accountId": account_id})
@@ -566,17 +595,28 @@ class TBankService:
         if (data.get("limitsLoadingInProgress") is not False or not isinstance(data.get("securities"), list)
                 or data.get("accountId", account_id) != account_id):
             return result
-        for item in candidates:
-            figi = item["figi"]
-            if any(not p.get("figi") or p["figi"] == figi or p.get("ticker") == item["ticker"]
-                   for p in data["securities"]):
+        remaining = 10
+        for ticker, candidate in candidates.items():
+            refs = groups[ticker]
+            item = active.get(ticker, candidate)
+            if not all(refs) or item["figi"] not in refs or len(refs) > remaining:
                 continue
-            response = await self._post(f"{_BASE}/tinkoff.public.invest.api.contract.v1.InstrumentsService/BondBy",
-                                        {"idType": "INSTRUMENT_ID_TYPE_FIGI", "id": figi})
-            self._check_response(response)
-            record = _redemption(item, journal[figi], response.json()["instrument"], snapshot)
+            if any(not p.get("figi") for p in data["securities"]) or any(
+                    p.get("figi") in refs or p.get("ticker") == ticker for p in positions + data["securities"]):
+                continue
+            if any(i["figi"] in refs and i["ticker"] != ticker for i in items):
+                continue
+            cards = {}
+            for key in refs:
+                remaining -= 1
+                response = await self._post(f"{_BASE}/tinkoff.public.invest.api.contract.v1.InstrumentsService/BondBy",
+                                            {"idType": "INSTRUMENT_ID_TYPE_FIGI", "id": key})
+                self._check_response(response)
+                cards[key] = response.json()["instrument"]
+            ops = [op for key in refs for op in journal[key]]
+            record = _redemption(item, ops, cards, snapshot)
             if record:
-                result[figi] = record
+                result[item["figi"]] = record
         return result
 
     async def sync_portfolio(
@@ -617,6 +657,12 @@ class TBankService:
         since = snapshot - timedelta(days=5 * 365)
         until = datetime.now(timezone.utc)
         try:
+            if not cfg.get("last_operations_sync_at"):
+                accounts = await self._post(_ACCOUNTS_URL, {})
+                self._check_response(accounts)
+                account, = [a for a in accounts.json()["accounts"] if a["id"] == account_id]
+                if account.get("openedDate"):
+                    since = _instant(account["openedDate"])
             operations = await self.get_operations(
                 account_id, since.isoformat(), until.isoformat(),
             )
@@ -635,11 +681,10 @@ class TBankService:
 
         redemptions = {}
         if not errors:
-            absent = [i for i in db_items if not any(
-                p.get("figi") == i["figi"] or p.get("ticker") == i["ticker"] for p in positions)]
+            known = storage.redeemed_tickers(portfolio_id, account_id)
             try:
                 redemptions = await asyncio.wait_for(
-                    self._verify_redemptions(absent, journal, account_id, snapshot), timeout=20)
+                    self._verify_redemptions(db_items, journal, account_id, snapshot, positions, known), timeout=20)
             except (TBankError, KeyError, ValueError, TypeError, AttributeError, asyncio.TimeoutError, OverflowError):
                 logger.warning("Redemption needs reconciliation for portfolio_id=%d", portfolio_id)
 
@@ -746,7 +791,7 @@ class TBankService:
         if (missing and not errors and cfg["last_operations_sync_at"] and cfg["last_sync_at"]
                 and all(i["figi"]
                         and db_tickers[i["ticker"]] == db_figis[i["figi"]] == 1
-                        and journal_figis[i["ticker"]] == {i["figi"]}
+                        and (i["figi"] in redemptions or journal_figis[i["ticker"]] == {i["figi"]})
                         and _covers_prior(totals.get(i["figi"], {}), previous.get(i["figi"], {}))
                         and ((can_redeem and i["figi"] in redemptions
                               and receipts.get(i["figi"], 0) == sum(
@@ -761,6 +806,14 @@ class TBankService:
             except Exception as exc:
                 logger.warning("T-Bank close failed for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
                 errors.extend(i["ticker"] for i in missing)
+
+        historical = [r for r in redemptions.values() if r["ticker"] not in db_map]
+        if historical and not errors and not missing:
+            try:
+                storage.record_historical_redemptions(cfg, historical)
+            except Exception:
+                logger.exception("Historical redemption write failed for portfolio_id=%d", portfolio_id)
+                errors.append("история погашений")
 
         if not missing and not errors:
             try:
