@@ -496,7 +496,7 @@ async def test_redemption_two_buys_amortization_and_late_coupon(broker, client, 
         assert conn.execute("SELECT count(*) FROM tbank_coupon_events WHERE portfolio_id=?", (b.pid,)).fetchone()[0] == 15
 
 
-@pytest.mark.parametrize('scenario', ['sale', 'split', 'amort', 'ofz', 'foreign', 'excess', 'held', 'transfer'])
+@pytest.mark.parametrize('scenario', ['partial_buy', 'partial_sale', 'bad_rest', 'sale', 'split', 'amort', 'ofz', 'foreign', 'excess', 'held', 'transfer'])
 async def test_historical_redemption(broker, client, auth_headers, scenario):
     b = broker
     def rub(units):
@@ -509,11 +509,15 @@ async def test_historical_redemption(broker, client, auth_headers, scenario):
     ops = [order('BUY', -9, -9900, 10, commission=rub(-5)), order('COUPON', -4, 70),
            order('BOND_REPAYMENT_FULL', -1, 10000)]
     expected = 95
-    if scenario in ('sale', 'foreign'):
+    if scenario in ('partial_buy', 'bad_rest'):
+        ops[0].update(quantity='25', quantityRest='15' if scenario == 'partial_buy' else '14')
+    if scenario in ('sale', 'foreign', 'partial_sale'):
         b.bonds['F-B'] = dict(bond, figi='F-B', isin='B' if scenario == 'foreign' else 'A')
         ops[0]['figi'] = 'F-B'
         ops.append(order('SELL', -3, 2050, 2, commission=rub(-2)))
         ops[2]['payment'] = rub(8000)
+        if scenario == 'partial_sale':
+            ops[-1].update(quantity='8', quantityRest='6')
         expected = 143
     if scenario == 'ofz':
         bond['isin'] = 'RU000A100EG3'
@@ -538,7 +542,7 @@ async def test_historical_redemption(broker, client, auth_headers, scenario):
     assert (await client.get(url)).status_code in (401, 403)
     r = await client.get(url, headers=auth_headers)
     assert r.status_code == 200
-    if scenario in ('held', 'foreign', 'excess', 'transfer'):
+    if scenario in ('bad_rest', 'held', 'foreign', 'excess', 'transfer'):
         assert r.json()['items'] == [] and b.db.redemption_profit(b.pid) == 0
         return
     row, = r.json()['items']
