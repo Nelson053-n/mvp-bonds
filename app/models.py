@@ -133,6 +133,7 @@ class InstrumentMetrics(BaseModel):
 class PortfolioTableResponse(BaseModel):
     items: list[InstrumentMetrics]
     closed_coupons: float = 0.0
+    redemption_profit: float = 0.0
 
 
 class ValidationRequest(BaseModel):
