@@ -482,7 +482,7 @@ class TBankService:
                     op["coupon_minor"] = _coupon_minor(op["payment"])
                 # Retain only fields needed for matching fills and coupon accounting.
                 row = {k: op[k] for k in ("id", "figi", "ticker", "date", "instrumentType", "quantity",
-                                         "quantityRest", "quantityDone", "tradesInfo", "coupon_currency",
+                                         "quantityRest", "quantityDone", "tradesInfo", "coupon_currency", "assetUid", "name",
                                          "coupon_minor", "commission", "parentOperationId") if k in op}
                 row["cash_flow"] = op.get("payment")
                 row.update(operation_type=op["type"], payment=_money_value(op.get("payment")))
@@ -658,7 +658,10 @@ class TBankService:
         since = snapshot - timedelta(days=5 * 365)
         until = datetime.now(timezone.utc)
         try:
-            if not cfg.get("last_operations_sync_at"):
+            opened = storage.sales_since(portfolio_id, account_id)
+            if opened:
+                since = _instant(opened)
+            else:
                 accounts = await self._post(_ACCOUNTS_URL, {})
                 self._check_response(accounts)
                 account, = [a for a in accounts.json()["accounts"] if a["id"] == account_id]
@@ -815,6 +818,13 @@ class TBankService:
             except Exception:
                 logger.exception("Historical redemption write failed for portfolio_id=%d", portfolio_id)
                 errors.append("история погашений")
+
+        if not missing and not errors:
+            try:
+                storage.record_sales(cfg, since.isoformat(), operations, positions)
+            except Exception:
+                logger.warning("Sales reconciliation failed for portfolio_id=%d", portfolio_id)
+                errors.append("история продаж")
 
         if not missing and not errors:
             try:

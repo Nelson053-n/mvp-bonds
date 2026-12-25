@@ -136,7 +136,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 28
+    SCHEMA_VERSION = 29
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -199,6 +199,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (26, self._migration_v26),
             (27, self._migration_v27),
             (28, self._migration_v28),
+            (29, self._migration_v29),
         ]
 
         for version, migrate in migrations:
@@ -209,6 +210,12 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v29(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""CREATE TABLE IF NOT EXISTS tbank_sales (
+            portfolio_id INTEGER NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL, since TEXT NOT NULL, movement_ids TEXT NOT NULL,
+            items TEXT NOT NULL, PRIMARY KEY(portfolio_id,account_id))""")
 
     def _migration_v28(self, conn: sqlite3.Connection) -> None:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tbank_redemptions)")}
@@ -2112,6 +2119,58 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         with self._connect() as conn:
             return {r[0] for r in conn.execute(
                 "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
+
+    def sales_since(self, pid, account):
+        with self._connect() as conn:
+            row = conn.execute("SELECT since FROM tbank_sales WHERE portfolio_id=? AND account_id=?",
+                               (pid, account)).fetchone()
+        return row[0] if row else None
+
+    def record_sales(self, cfg, since, operations, positions):
+        from app.services.tbank_sales import sale_history
+        pid, account = cfg["portfolio_id"], cfg["tbank_account_id"]
+        ids = sorted(o["id"] for o in operations if o.get("instrumentType") in ("bond", "share", "etf")
+                     and o["operation_type"].removeprefix("OPERATION_TYPE_") in
+                     ("BUY", "BUY_CARD", "SELL", "SELL_CARD", "BROKER_FEE", "BOND_REPAYMENT", "BOND_REPAYMENT_FULL"))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("""SELECT 1 FROM portfolio_sync WHERE portfolio_id=? AND tbank_account_id=?
+                                   AND sync_enabled=1 AND last_sync_at IS ?""",
+                                (pid, account, cfg["last_sync_at"])).fetchone():
+                raise ValueError("Sync changed")
+            previous = conn.execute("SELECT movement_ids FROM tbank_sales WHERE portfolio_id=? AND account_id=?",
+                                    (pid, account)).fetchone()
+            if previous:
+                prior_ids = set(json.loads(previous[0]))
+                if set(ids) < prior_ids and not any(o["operation_type"] in
+                        ("OPERATION_TYPE_SELL", "OPERATION_TYPE_SELL_CARD", "OPERATION_TYPE_BOND_REPAYMENT_FULL")
+                        for o in operations):
+                    # A coupon-only delta cannot replace the prior sales snapshot.
+                    return
+                if not prior_ids.issubset(ids):
+                    raise ValueError("Incomplete sales journal")
+            redeemed = {r[0] for r in conn.execute(
+                "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
+            items = sale_history(operations, positions, redeemed)
+            conn.execute("""INSERT INTO tbank_sales VALUES (?,?,?,?,?)
+                         ON CONFLICT(portfolio_id,account_id) DO UPDATE SET
+                         movement_ids=excluded.movement_ids, items=excluded.items
+                         WHERE items<>excluded.items OR movement_ids<>excluded.movement_ids""",
+                         (pid, account, since, json.dumps(ids), json.dumps(items, ensure_ascii=False)))
+
+    def sales_history(self, pid):
+        with self._connect() as conn:
+            row = conn.execute("""SELECT r.items,s.bonds_only FROM tbank_sales r JOIN portfolio_sync s
+                ON r.portfolio_id=s.portfolio_id AND r.account_id=s.tbank_account_id
+                WHERE r.portfolio_id=?""", (pid,)).fetchone()
+        items = json.loads(row[0]) if row else []
+        for item in items:
+            item["included"] = (not item["warning"] and item["currency"] == "rub"
+                                and (not row[1] or item["type"] == "bond"))
+        return items
+
+    def sales_profit(self, pid):
+        return sum(round(i["profit"] * 100) for i in self.sales_history(pid) if i["included"]) / 100
 
     def redemption_history(self, pid):
         with self._connect() as conn:
