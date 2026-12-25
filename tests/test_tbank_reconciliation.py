@@ -64,7 +64,12 @@ def broker(monkeypatch, storage_service, client, auth_headers):
     async def post(self, url, payload, **kwargs):
         if url.endswith("/GetAccounts"):
             return httpx.Response(200, json={"accounts": [{"id": "account"}, {"id": "other"}]})
+        if url.endswith("/BondBy"):
+            assert payload["id"] == "F-A"
+            return httpx.Response(200, json={"instrument": data.bond})
         assert payload["accountId"] == "account"
+        if url.endswith("/GetPositions"):
+            return httpx.Response(200, json=data.balances)
         if url.endswith("/GetPortfolio"):
             return httpx.Response(200, json=data.snapshot)
         assert payload["state"] == "OPERATION_STATE_EXECUTED"
@@ -371,3 +376,119 @@ async def test_broker_owner_and_request_caps(broker):
         assert (await broker.request()).status_code == 429
     finally:
         tbank_sync_service._active_owners.discard(1)
+
+
+def redeemed(b):
+    def rub(amount):
+        return dict(currency="rub", units=str(amount))
+    b.hold()
+    b.db.update_sync_status(b.pid, b.seen, "PENDING_REMOVAL:A")
+    b.bond = dict(figi="F-A", isin="A", initialNominal=rub(1000), nominal=rub(0))
+    b.balances = {"securities": [], "limitsLoadingInProgress": False}
+    b.journal_buy.update(payment=rub(-9100), commission=rub(-4))
+    b.journal["items"] = [
+        trade("BOND_REPAYMENT_FULL", -1, 0, payment=rub(2000)),
+        trade("COUPON", -0.5, 0, payment=rub(12)),
+        trade("BOND_REPAYMENT", -3, 0, payment=rub(8000)),
+        trade("BROKER_FEE", -6, 0, payment=rub(-4), parentOperationId=b.journal_buy["id"]),
+        b.journal["items"][2], b.journal_buy,
+    ]
+
+
+async def test_redemption_pending_coupons_cash_and_profit(broker, client, auth_headers):
+    b = broker
+    redeemed(b)
+    prior = b.coupons()
+    result = await b.sync()
+    assert result["ok"] and result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid) and prior == b.coupons()
+    assert (await b.sync())["removed"] == 0
+    for _ in range(2):
+        r = await client.get(f"/portfolios/{b.pid}/table", headers=auth_headers)
+        assert r.status_code == 200
+        assert r.json()["closed_coupons"] == 60 and r.json()["redemption_profit"] == 896
+    assert b.db.get_sync_config(b.pid)["cash_balance"]
+    assert not b.db.get_sync_config(b.pid)["last_sync_error"]
+
+
+@pytest.mark.parametrize("case", ["partial", "rebuy", "duplicate", "missing", "present", "blocked",
+                                  "account", "currency", "qty", "fee", "snapshot", "rollback", "fraction", "nonzero", "in_progress"])
+async def test_redemption_ambiguous_keeps_position(broker, case):
+    b = broker
+    redeemed(b)
+    ops = b.journal["items"]
+    if case == "partial":
+        ops[0]["type"] = "OPERATION_TYPE_BOND_REPAYMENT"
+    elif case == "rebuy":
+        ops.append(trade("BUY", -0.1, payment=dict(currency="rub", units="-1")))
+    elif case == "duplicate":
+        ops.append(dict(ops[0], id="other"))
+    elif case == "missing":
+        ops.pop(2)
+    elif case == "present":
+        b.snapshot["positions"].append(position("A"))
+    elif case == "blocked":
+        b.balances["securities"].append(dict(figi="F-A", balance="0", blocked="10"))
+    elif case == "account":
+        ops[0]["brokerAccountId"] = "other"
+    elif case == "currency":
+        ops[0]["payment"]["currency"] = "usd"
+    elif case == "qty":
+        ops[-1]["quantityDone"] = "9"
+    elif case == "fee":
+        ops[3]["payment"]["units"] = "-5"
+    elif case == "snapshot":
+        b.snapshot["positions"] = []
+    elif case == "fraction":
+        ops[-1]["quantityDone"] = 10.5
+    elif case == "nonzero":
+        b.bond["nominal"]["units"] = "100"
+    elif case == "in_progress":
+        b.balances["limitsLoadingInProgress"] = True
+    else:
+        with b.db._connect() as conn:
+            conn.execute("""CREATE TRIGGER fail_redeem BEFORE INSERT ON tbank_redemptions
+                            BEGIN SELECT RAISE(ABORT,'test'); END""")
+    try:
+        result = await b.sync()
+        assert result["removed"] == 0 and b.db.get_tbank_items(b.pid)
+        assert b.db.redemption_profit(b.pid) == 0
+        if case == "rollback":
+            assert not result["ok"]
+    finally:
+        if case == "rollback":
+            with b.db._connect() as conn:
+                conn.execute("DROP TRIGGER fail_redeem")
+
+
+async def test_redemption_two_buys_amortization_and_late_coupon(broker, client, auth_headers, monkeypatch):
+    b = broker
+    b.hold(200)
+    b.bond = dict(figi="F-A", isin="A", initialNominal=dict(units="1000", currency="rub"),
+                  nominal=dict(units="0", currency="rub"))
+    b.balances = {"securities": [], "limitsLoadingInProgress": False}
+
+    def flow(kind, h, minor, qty=0, **extra):
+        units = int(minor / 100)
+        money = dict(currency="rub", units=str(units), nano=(minor - units * 100) * 10**7)
+        return trade(kind, h, qty, payment=money, **extra)
+
+    purchases = [flow("BUY", -48, -9667000, 100), flow("BUY", -47, -9670710, 100)]
+    fees = [flow("BROKER_FEE", -46+i, -3867, parentOperationId=p["id"]) for i, p in enumerate(purchases)]
+    for p, fee in zip(purchases, fees):
+        p["commission"] = fee["payment"]
+    payouts = [flow("BOND_REPAYMENT", -18+i, 1660000 if i < 8 else 1680000) for i in range(11)]
+    payouts.append(flow("BOND_REPAYMENT_FULL", -6, 1680000))
+    coupons = [flow("COUPON", -40+i, 190000) for i in range(14)]
+    b.journal["items"] = payouts + fees + coupons + purchases
+    b.db.update_sync_status(b.pid, b.seen, "PENDING_REMOVAL:A")
+    assert (await b.sync())["removed"] == 1
+    assert b.db.redemption_profit(b.pid) == 6545.56
+    b.journal["items"].append(flow("COUPON", -1, 155400))
+    assert (await b.sync())["removed"] == 0
+    monkeypatch.setattr(b.db, "get_portfolios", lambda _: [{"id": b.pid, "name": "isolated"}])
+    for path in [f"{b.pid}/table", "all/table?group=ticker"]:
+        data = (await client.get("/portfolios/" + path, headers=auth_headers)).json()
+        assert data["closed_coupons"] == 28154 and data["redemption_profit"] == 6545.56
+    with b.db._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM tbank_coupon_events WHERE portfolio_id=?", (b.pid,)).fetchone()[0] == 15

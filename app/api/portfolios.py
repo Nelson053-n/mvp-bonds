@@ -380,7 +380,8 @@ async def get_all_table(
     for d in items:
         d["weight"] = round(float(d.get("current_value") or 0) / total_value * 100, 2)
     closed = sum(storage_service.closed_coupon_total(p['id']) for p in _portfolios)
-    manual_result = closed
+    redeemed = sum(storage_service.redemption_profit(p['id']) for p in _portfolios)
+    manual_result = closed + redeemed
     has_manual = False
     for p in _portfolios:
         selected = [r for r in rows if origin.get(id(r), (None,))[0] == p['id']]
@@ -394,7 +395,7 @@ async def get_all_table(
             manual_result += result
         else:
             manual_result += sum((r.full_profit if r.full_profit is not None else r.profit) for r in selected)
-    return {"items": items, "closed_coupons": round(closed, 2), 'accounting_result': manual_result if has_manual else None,
+    return {"items": items, "closed_coupons": round(closed, 2), "redemption_profit": round(redeemed, 2), 'accounting_result': manual_result if has_manual else None,
             'has_manual_accounting': has_manual}
 
 

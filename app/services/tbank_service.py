@@ -144,6 +144,75 @@ def _covers_prior(data: dict, prior: dict) -> bool:
         return False
 
 
+def _rub_minor(value: dict) -> int:
+    if value["currency"].lower() != "rub":
+        raise ValueError("Unsupported redemption currency")
+    units, nano = int(str(value["units"])), int(str(value.get("nano", 0)))
+    if abs(nano) >= 10**9 or nano % 10**7 or units * nano < 0:
+        raise ValueError("Invalid money precision")
+    return units * 100 + nano // 10**7
+
+
+def _redemption(item, ops, bond, snapshot):
+    """Prove one complete holding cycle. Partial sales or transfers need manual review."""
+    if (item["instrument_type"] != "bond" or bond["figi"] != item["figi"]
+            or bond["isin"] != item["ticker"] or _rub_minor(bond["nominal"]) != 0):
+        return None
+    face = _rub_minor(bond["initialNominal"])
+    buys, fees, payments = {}, {}, []
+    qty = cost = 0
+    final = None
+    for op in ops:
+        kind = op["operation_type"]
+        when = _instant(op["date"])
+        if (op.get("ticker") != item["ticker"] or op.get("instrumentType") != "bond"
+                or when >= snapshot or op["figi"] != item["figi"]):
+            return None
+        if kind == "OPERATION_TYPE_COUPON" and op.get("coupon_currency") != "rub":
+            return None
+        if kind in ("OPERATION_TYPE_COUPON", "OPERATION_TYPE_BOND_TAX", "OPERATION_TYPE_TAX"):
+            continue
+        amount = _rub_minor(op["cash_flow"])
+        if kind in ("OPERATION_TYPE_BUY", "OPERATION_TYPE_BUY_CARD"):
+            units = int(str(op["quantity"]))
+            if (units <= 0 or int(str(op["quantityDone"])) != units
+                    or int(str(op["quantityRest"])) != 0 or amount >= 0):
+                return None
+            qty += units
+            cost -= amount
+            buys[op["id"]] = (when, _rub_minor(op["commission"]) if op.get("commission") else None)
+        elif kind == "OPERATION_TYPE_BROKER_FEE":
+            parent = op["parentOperationId"]
+            if not parent or parent in fees or amount >= 0:
+                return None
+            fees[parent] = amount
+        elif kind in ("OPERATION_TYPE_BOND_REPAYMENT", "OPERATION_TYPE_BOND_REPAYMENT_FULL"):
+            if amount <= 0:
+                return None
+            if kind == "OPERATION_TYPE_BOND_REPAYMENT_FULL":
+                if final:
+                    return None
+                final = op
+            payments.append((when, amount))
+        else:
+            return None
+    if not final or not buys or not fees.keys() <= buys.keys() or qty != item["quantity"]:
+        return None
+    paid = sum(amount for _, amount in payments)
+    end = _instant(final["date"])
+    if (paid != face * qty or max(t for t, _ in payments) != end
+            or max(t for t, _ in buys.values()) >= min(t for t, _ in payments)):
+        return None
+    commission = 0
+    for key, (_, embedded) in buys.items():
+        # The fee commonly appears both on the buy and as a linked operation.
+        fee = fees.get(key, embedded)
+        if fee is None or fee > 0 or (embedded is not None and embedded != fee):
+            return None
+        commission -= fee
+    return (final["id"], final["date"], cost, commission, paid)
+
+
 def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: datetime) -> bool:
     """Reconcile executed units at the previous observation and before this snapshot."""
     try:
@@ -394,7 +463,8 @@ class TBankService:
                 # Retain only fields needed for matching fills and coupon accounting.
                 row = {k: op[k] for k in ("id", "figi", "ticker", "date", "instrumentType", "quantity",
                                          "quantityRest", "quantityDone", "tradesInfo", "coupon_currency",
-                                         "coupon_minor") if k in op}
+                                         "coupon_minor", "commission", "parentOperationId") if k in op}
+                row["cash_flow"] = op.get("payment")
                 row.update(operation_type=op["type"], payment=_money_value(op.get("payment")))
                 out.append(row)
             if page.get("hasNext") is False:
@@ -483,6 +553,32 @@ class TBankService:
         positions = await self.get_positions(account_id)
         return self._positions_to_items(positions)
 
+    async def _verify_redemptions(self, items, journal, account_id, snapshot):
+        result = {}
+        candidates = [i for i in items if i["figi"] and any(
+            o["operation_type"] == "OPERATION_TYPE_BOND_REPAYMENT_FULL" for o in journal[i["figi"]])]
+        if not candidates or len(candidates) > 10:
+            return result
+        balances = await self._post(f"{_BASE}/tinkoff.public.invest.api.contract.v1.OperationsService/GetPositions",
+                                    {"accountId": account_id})
+        self._check_response(balances)
+        data = balances.json()
+        if (data.get("limitsLoadingInProgress") is not False or not isinstance(data.get("securities"), list)
+                or data.get("accountId", account_id) != account_id):
+            return result
+        for item in candidates:
+            figi = item["figi"]
+            if any(not p.get("figi") or p["figi"] == figi or p.get("ticker") == item["ticker"]
+                   for p in data["securities"]):
+                continue
+            response = await self._post(f"{_BASE}/tinkoff.public.invest.api.contract.v1.InstrumentsService/BondBy",
+                                        {"idType": "INSTRUMENT_ID_TYPE_FIGI", "id": figi})
+            self._check_response(response)
+            record = _redemption(item, journal[figi], response.json()["instrument"], snapshot)
+            if record:
+                result[figi] = record
+        return result
+
     async def sync_portfolio(
         self,
         portfolio_id: int,
@@ -536,6 +632,16 @@ class TBankService:
                 check = "duplicate"
             logger.warning("T-Bank journal unavailable for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
             errors.append("история операций")
+
+        redemptions = {}
+        if not errors:
+            absent = [i for i in db_items if not any(
+                p.get("figi") == i["figi"] or p.get("ticker") == i["ticker"] for p in positions)]
+            try:
+                redemptions = await asyncio.wait_for(
+                    self._verify_redemptions(absent, journal, account_id, snapshot), timeout=20)
+            except (TBankError, KeyError, ValueError, TypeError, AttributeError, asyncio.TimeoutError, OverflowError):
+                logger.warning("Redemption needs reconciliation for portfolio_id=%d", portfolio_id)
 
         # No writes before the broker round trips finish. A stale response must
         # not apply to a disabled/reconfigured account or an edited position.
@@ -635,16 +741,22 @@ class TBankService:
             errors.append("неполные данные по бумагам")
         # A filtered raw row, an unexplained second omission or any partial
         # write makes the snapshot unsafe for *all* automatic removals.
-        if (missing and not errors
-                and not cfg["last_sync_error"] and cfg["last_operations_sync_at"] and cfg["last_sync_at"]
+        pending = cfg["last_sync_error"] or ""
+        can_redeem = not pending or pending.startswith("PENDING_REMOVAL:")
+        if (missing and not errors and cfg["last_operations_sync_at"] and cfg["last_sync_at"]
                 and all(i["figi"]
                         and db_tickers[i["ticker"]] == db_figis[i["figi"]] == 1
                         and journal_figis[i["ticker"]] == {i["figi"]}
                         and _covers_prior(totals.get(i["figi"], {}), previous.get(i["figi"], {}))
-                        and _confirmed_close(i, journal[i["figi"]], cfg["last_sync_at"], snapshot)
+                        and ((can_redeem and i["figi"] in redemptions
+                              and receipts.get(i["figi"], 0) == sum(
+                                  op["coupon_minor"] for op in journal[i["figi"]]
+                                  if op.get("coupon_currency") == "rub"))
+                             or (not pending and _confirmed_close(
+                                 i, journal[i["figi"]], cfg["last_sync_at"], snapshot)))
                         for i in missing)):
             try:
-                removed = storage.close_tbank_items(cfg, missing)
+                removed = storage.close_tbank_items(cfg, missing, redemptions=redemptions)
                 missing = []
             except Exception as exc:
                 logger.warning("T-Bank close failed for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)

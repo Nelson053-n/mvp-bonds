@@ -8,10 +8,10 @@ const fn = name => {
   assert.notEqual(start, -1);
   return src.slice(start, src.indexOf('\n      }',start)+8);
 };
-function render(rows, closed, mode) {
+function render(rows, closed, mode, redeemed = 0) {
   const nodes = {};
   const ctx = {
-    tableRows:rows, closedCoupons:closed, window:{_profitMode:mode}, isAllMode:false,
+    tableRows:rows, closedCoupons:closed, redemptionProfit:redeemed, window:{_profitMode:mode}, isAllMode:false,
     document:{getElementById:id=>id.startsWith('stat-risk') ? null : (nodes[id]??={style:{}})},
     portfolios:[], t:x=>x, fmt:String, roundTo2:v=>Math.round(v*100)/100, _applyRfTax:v=>v,
     animateCounter:(el,val)=>{el.value=val;}
@@ -61,4 +61,12 @@ test('coupon warning follows the selected portfolio and clears on recovery', () 
   ctx.isAllMode=true;
   ctx.showCouponWarning(1,'stale');
   assert.equal(el.hidden,true);
+});
+test('redemption adds only net capital result to full profit',()=>{
+  const r=render([],60,'full',896);
+  assert.equal(r.profit,956);
+  assert.equal(r.totalRealizedCoupons,60);
+  assert.equal(r.totalAssets,0);
+  assert.equal(render([],0,'full',-7).profit,-7);
+  assert.equal(render([row],60,'total',896).profit,50);
 });

@@ -136,7 +136,7 @@ async def test_lifecycle(broker, client, auth_headers, monkeypatch):
     assert b.db.get_tbank_items(b.pid) == [] and b.coupons()[0][0] == 700
     assert await seen() == 700
     table = (await client.get(f"/portfolios/{b.pid}/table", headers=auth_headers)).json()
-    assert table == {"items": [], "closed_coupons": 700}
+    assert table == {"items": [], "closed_coupons": 700, "redemption_profit": 0}
     monkeypatch.setattr(b.db, "get_portfolios", lambda _: [{"id": b.pid, "name": "isolated"}])
 
     async def grouped():

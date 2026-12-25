@@ -135,7 +135,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 26
+    SCHEMA_VERSION = 27
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -196,6 +196,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (24, self._migration_v24),
             (25, self._migration_v25),
             (26, self._migration_v26),
+            (27, self._migration_v27),
         ]
 
         for version, migrate in migrations:
@@ -206,6 +207,16 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v27(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""CREATE TABLE IF NOT EXISTS tbank_redemptions (
+            portfolio_id INTEGER NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL, figi TEXT NOT NULL, ticker TEXT NOT NULL,
+            operation_id TEXT NOT NULL, redeemed_at TEXT NOT NULL,
+            cost_minor INTEGER NOT NULL, fee_minor INTEGER NOT NULL, principal_minor INTEGER NOT NULL,
+            PRIMARY KEY(portfolio_id, account_id, operation_id),
+            UNIQUE(portfolio_id, account_id, figi)
+        )""")
 
     def _migration_v26(self, conn: sqlite3.Connection) -> None:
         if "source" not in {r[1] for r in conn.execute("PRAGMA table_info(coupon_history)")}:
@@ -2061,8 +2072,22 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             for row in rows
         ]
 
+    def redemption_profit(self, portfolio_id: int) -> float:
+        """Coupons are reported independently by closed_coupon_total."""
+        with self._connect() as conn:
+            minor = conn.execute("""
+                SELECT COALESCE(SUM(r.principal_minor-r.cost_minor-r.fee_minor),0)
+                FROM tbank_redemptions r JOIN portfolio_sync s
+                  ON s.portfolio_id=r.portfolio_id AND s.tbank_account_id=r.account_id
+                WHERE r.portfolio_id=? AND NOT EXISTS (
+                    SELECT 1 FROM portfolio_items i WHERE i.portfolio_id=r.portfolio_id
+                    AND i.figi=r.figi AND i.source='tbank' AND i.deleted_at IS NULL)
+            """, (portfolio_id,)).fetchone()[0]
+            return minor / 100
+
     def close_tbank_items(
         self, cfg: dict, items: list[dict], *, resolve: bool = False, remaining_error: str | None = None,
+        redemptions: dict | None = None,
     ) -> int:
         """Soft-close an unchanged batch atomically. Coupon history belongs to the account."""
         from datetime import datetime, timezone
@@ -2092,6 +2117,11 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                 )
                 if changed.rowcount != 1:
                     raise ValueError("Позиция изменилась во время сверки")
+                if redemptions and item["figi"] in redemptions:
+                    conn.execute("""INSERT INTO tbank_redemptions
+                        (portfolio_id, account_id, figi, ticker, operation_id, redeemed_at,
+                         cost_minor, fee_minor, principal_minor) VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (pid, cfg["tbank_account_id"], item["figi"], item["ticker"], *redemptions[item["figi"]]))
             if resolve:
                 conn.execute("UPDATE portfolio_sync SET last_sync_error=? WHERE portfolio_id=?",
                              (remaining_error, pid))
