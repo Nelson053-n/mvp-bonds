@@ -292,6 +292,13 @@ async def tbank_sync_enable(
     }
 
 
+@router.get("/sync/redemptions")
+async def redemptions(response: Response, portfolio_id: int, current_user: dict = Depends(get_current_user)) -> dict:
+    _get_portfolio_or_403(portfolio_id, current_user["sub"])
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"items": storage_service.redemption_history(portfolio_id)}
+
+
 @router.get("/sync/coupon-history")
 async def coupon_history(
     response: Response,

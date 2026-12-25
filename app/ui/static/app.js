@@ -4238,7 +4238,45 @@
         }
       }
 
+      let redemptionRequest = 0;
+      async function loadRedemptions(pid) {
+        const panel = document.getElementById('redeemed-bonds');
+        const body = document.getElementById('redeemed-rows');
+        const seq = ++redemptionRequest;
+        panel.hidden = true;
+        body.replaceChildren();
+        if (!pid || isAllMode || isReadOnly) return;
+        const resp = await apiFetch('/tbank/sync/redemptions?portfolio_id=' + encodeURIComponent(pid), {cache:'no-store'});
+        if (!resp.ok) return;
+        const {items} = await resp.json();
+        if (seq !== redemptionRequest || portfolioId !== pid || isAllMode || isReadOnly || !items.length) return;
+        const money = new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2, maximumFractionDigits:2});
+        for (const row of items) {
+          const tr = body.insertRow();
+          const label = tr.insertCell();
+          label.style.textAlign = 'left';
+          label.textContent = row.name;
+          if (row.isin !== row.name) {
+            const code = document.createElement('small');
+            code.style.cssText = 'display:block;color:var(--text-muted)';
+            code.textContent = row.isin;
+            label.append(code);
+          }
+          tr.insertCell().textContent = new Date(row.date).toLocaleDateString('ru-RU', {timeZone:'Europe/Moscow'});
+          for (const field of ['cost','sales','principal','fees','coupons','profit']) {
+            const td = tr.insertCell();
+            td.textContent = money.format(row[field]);
+            td.style.textAlign = 'right';
+            if (field === 'profit') td.className = row.profit >= 0 ? 'positive' : 'negative';
+          }
+        }
+        document.getElementById('redeemed-count').textContent = ' · ' + items.length;
+        panel.hidden = false;
+      }
+
       async function syncTableFromServer() {
+        redemptionRequest++;
+        document.getElementById('redeemed-bonds').hidden = true;
         const scope = isAllMode ? "all" : portfolioId;
         showSkeletonRows();
         if (_soldBanner) _soldBanner.style.display = 'none';
@@ -4280,6 +4318,7 @@
         if (scope !== (isAllMode ? "all" : portfolioId)) return;
         closedCoupons = Number(payload.closed_coupons || 0);
         redemptionProfit = Number(payload.redemption_profit || 0);
+        loadRedemptions(portfolioId).catch(() => {});
         if (isAllMode) { window._allHasManualAccounting = !!payload.has_manual_accounting; window._allAccountingResult = payload.accounting_result; }
         else if (window._manualAccountPortfolioId !== portfolioId) { window._manualAccountState = null; window._manualAccountPortfolioId = portfolioId; }
         // Keep custom (off-exchange) items: they carry is_traded=false by design,

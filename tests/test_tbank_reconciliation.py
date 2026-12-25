@@ -65,6 +65,8 @@ def broker(monkeypatch, storage_service, client, auth_headers):
         if url.endswith("/GetAccounts"):
             return httpx.Response(200, json={"accounts": [{"id": "account"}, {"id": "other"}]})
         if url.endswith("/BondBy"):
+            if hasattr(data, "bonds"):
+                return httpx.Response(200, json={"instrument": data.bonds[payload["id"]]})
             assert payload["id"] == "F-A"
             return httpx.Response(200, json={"instrument": data.bond})
         assert payload["accountId"] == "account"
@@ -492,3 +494,84 @@ async def test_redemption_two_buys_amortization_and_late_coupon(broker, client, 
         assert data["closed_coupons"] == 28154 and data["redemption_profit"] == 6545.56
     with b.db._connect() as conn:
         assert conn.execute("SELECT count(*) FROM tbank_coupon_events WHERE portfolio_id=?", (b.pid,)).fetchone()[0] == 15
+
+
+@pytest.mark.parametrize('scenario', ['sale', 'split', 'amort', 'ofz', 'foreign', 'excess', 'held', 'transfer'])
+async def test_historical_redemption(broker, client, auth_headers, scenario):
+    b = broker
+    def rub(units):
+        return dict(units=str(units), currency='rub')
+    def order(kind, hours, amount, qty=0, **kw):
+        return trade(kind, hours, qty, payment=rub(amount), **kw)
+    bond = dict(figi='F-A', isin='A', ticker='A', nominal=rub(0), initialNominal=rub(1000), name='Test')
+    b.bonds = {'F-A': bond}
+    b.balances = dict(securities=[], limitsLoadingInProgress=False)
+    ops = [order('BUY', -9, -9900, 10, commission=rub(-5)), order('COUPON', -4, 70),
+           order('BOND_REPAYMENT_FULL', -1, 10000)]
+    expected = 95
+    if scenario in ('sale', 'foreign'):
+        b.bonds['F-B'] = dict(bond, figi='F-B', isin='B' if scenario == 'foreign' else 'A')
+        ops[0]['figi'] = 'F-B'
+        ops.append(order('SELL', -3, 2050, 2, commission=rub(-2)))
+        ops[2]['payment'] = rub(8000)
+        expected = 143
+    if scenario == 'ofz':
+        bond['isin'] = 'RU000A100EG3'
+    if scenario == 'held':
+        b.snapshot['positions'].append(position('A'))
+    if scenario == 'transfer':
+        ops.append(order('INPUT_SECURITIES', -5, 0, 1))
+    if scenario in ('split', 'excess'):
+        ops.append(order('BOND_REPAYMENT_FULL', -2, 2500))
+        if scenario == 'split':
+            ops[2]['payment'] = rub(7500)
+    if scenario == 'amort':
+        ops.extend([order('BOND_REPAYMENT', -7, 2000),
+                    order('BUY', -6, -795, 1, commission=rub(-1))])
+        ops[2]['payment'] = rub(8800)
+        expected = 99
+    b.journal['items'] = ops[::-1]
+    b.db.update_operations_sync_at(b.pid, None)
+    for _ in range(2):
+        assert (await b.sync())['ok']
+    url = f'/tbank/sync/redemptions?portfolio_id={b.pid}'
+    assert (await client.get(url)).status_code in (401, 403)
+    r = await client.get(url, headers=auth_headers)
+    assert r.status_code == 200
+    if scenario in ('held', 'foreign', 'excess', 'transfer'):
+        assert r.json()['items'] == [] and b.db.redemption_profit(b.pid) == 0
+        return
+    row, = r.json()['items']
+    assert row['name'] == 'Test' and row['isin'] == bond['isin']
+    assert row['profit'] == expected + 70 and row['coupons'] == 70
+    assert b.db.redemption_profit(b.pid) == expected
+    assert b.db.closed_coupon_total(b.pid) == 70
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_redemption_history_uses_current_account_only(broker, client, auth_headers):
+    b = broker
+    redeemed(b)
+    assert (await b.sync())["removed"] == 1
+    b.db.upsert_sync_config(b.pid, "fake", "test", "other", True)
+    assert b.db.redemption_history(b.pid) == [] and b.db.redemption_profit(b.pid) == 0
+    b.db.upsert_sync_config(b.pid, "fake", "test", "account", True)
+    assert b.db.redemption_history(b.pid)[0]["profit"] == 956
+    from app.services.auth_service import auth_service
+    user = auth_service.register("redemption_other", "synthetic")
+    response = await client.get(f"/tbank/sync/redemptions?portfolio_id={b.pid}",
+                                headers={"Authorization": "Bearer " + user["access_token"]})
+    assert response.status_code in (403, 404)
+
+
+async def test_backfill_on_new_connection(broker):
+    b = broker
+    b.db.update_operations_sync_at(b.pid, None)
+    b.bond = dict(figi="F-A", isin="A", initialNominal=dict(units="1000", currency="rub"),
+                  nominal=dict(units="0", currency="rub"))
+    b.balances = dict(securities=[], limitsLoadingInProgress=False)
+    b.journal_buy.update(payment=dict(currency="rub", units="-9000"), commission=dict(currency="rub", units="-2"))
+    b.journal["items"][0] = trade("BOND_REPAYMENT_FULL", -1, 0, payment=dict(currency="rub", units="10000"))
+    r = await b.request("enable", account_id="account", token="test-only-placeholder", bonds_only=True)
+    assert r.status_code == 200 and r.json()["ok"]
+    assert b.db.redemption_profit(b.pid) == 998 and b.db.closed_coupon_total(b.pid) == 48
