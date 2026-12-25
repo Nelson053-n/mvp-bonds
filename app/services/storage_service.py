@@ -2140,8 +2140,15 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                 raise ValueError("Sync changed")
             previous = conn.execute("SELECT movement_ids FROM tbank_sales WHERE portfolio_id=? AND account_id=?",
                                     (pid, account)).fetchone()
-            if previous and not set(json.loads(previous[0])).issubset(ids):
-                raise ValueError("Incomplete sales journal")
+            if previous:
+                prior_ids = set(json.loads(previous[0]))
+                if set(ids) < prior_ids and not any(o["operation_type"] in
+                        ("OPERATION_TYPE_SELL", "OPERATION_TYPE_SELL_CARD", "OPERATION_TYPE_BOND_REPAYMENT_FULL")
+                        for o in operations):
+                    # A coupon-only delta cannot replace the prior sales snapshot.
+                    return
+                if not prior_ids.issubset(ids):
+                    raise ValueError("Incomplete sales journal")
             redeemed = {r[0] for r in conn.execute(
                 "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
             items = sale_history(operations, positions, redeemed)
