@@ -4695,69 +4695,123 @@
           suppressed: 'повтор пропущен', failed: 'отправка не подтверждена', unconfigured: 'не подключён'
         };
 
+        function checkCard(row) {
+          const card = document.createElement('div');
+          card.style.cssText = 'font-size:13px;line-height:1.6;padding:10px 0;border-bottom:1px solid #8884';
+          const title = document.createElement('strong');
+          const sync = {ok:'', partial:' · Частичная синхронизация', error:' · Ошибка синхронизации'};
+          const source = row.source === 'auto' ? 'Автоматически' :
+            row.source === 'manual' ? 'Вручную' : 'Источник неизвестен';
+          title.textContent = new Date(row.checked_at).toLocaleString('ru-RU') + ' · ' + source + ' · ' +
+            (checkLabels[row.status] || 'Неизвестно') + (sync[row.sync_status] || '');
+          const details = document.createElement('div');
+          // Import stops on the first conflict or repeated broker operation.
+          const mismatch = ['projection', 'conflict'].includes(row.status) ? '≥1' : '—';
+          const duplicate = row.status === 'duplicate' ? '≥1' : '—';
+          const possible = row.status === 'possible_duplicate' ? '≥1' : '—';
+          details.textContent = 'Расхождения: ' + (row.mismatches ?? mismatch) +
+            ' · Дубли: ' + (row.duplicates ?? duplicate) + ' · Возможные дубли: ' + (row.possible_duplicates ?? possible);
+          const notice = document.createElement('div');
+          notice.textContent = 'Telegram: ' + (telegramLabels[row.notification] || '—');
+          card.append(title, details, notice);
+          return card;
+        }
+
+        let newestCheck = 0;
+        let historyPortfolioId = null;
+        let loadingChecks = false;
+        let historyTimer;
+        function historyVisible() {
+          return historyBox.open && !document.hidden && historyBox.getClientRects().length &&
+            _currentSyncPortfolioId && historyPortfolioId === portfolioId && _currentSyncPortfolioId === portfolioId;
+        }
+
+        function resetChecks() {
+          historyRequest++;
+          loadingChecks = false;
+          newestCheck = 0;
+          runs.replaceChildren();
+          document.getElementById('coupon-history-status').textContent = '';
+          older.hidden = true;
+        }
+
         async function loadChecks(before) {
+          if (!historyVisible() || loadingChecks) return;
+          loadingChecks = true;
           const pid = _currentSyncPortfolioId;
           const request = ++historyRequest;
-          older.hidden = true;
-          if (!before) runs.replaceChildren();
-          const info = document.createElement('p');
-          info.textContent = 'Загрузка…';
-          runs.append(info);
+          const refreshing = !before && newestCheck > 0;
+          const info = document.getElementById('coupon-history-status');
+          if (!newestCheck && !info.textContent) info.textContent = 'Загрузка…';
+          older.disabled = true;
           try {
-            const query = new URLSearchParams({portfolio_id: pid});
-            if (before) query.set('before', before);
-            const response = await apiFetch('/tbank/sync/coupon-history?' + query);
-            if (!response.ok) throw new Error();
-            const page = await response.json();
-            if (request !== historyRequest || pid !== _currentSyncPortfolioId) return;
-            if (!page.items.length) {
-              info.textContent = 'История появится после следующей синхронизации.';
-              return;
+            // Catch up across multiple pages after a hidden tab resumes.
+            let cursor = before;
+            let page;
+            const rows = [];
+            do {
+              const query = new URLSearchParams({portfolio_id: pid});
+              if (cursor) query.set('before', cursor);
+              const response = await apiFetch('/tbank/sync/coupon-history?' + query,
+                {signal: AbortSignal.timeout?.(12000)});
+              if (!response.ok) throw new Error();
+              page = await response.json();
+              if (request !== historyRequest || pid !== _currentSyncPortfolioId || !historyVisible()) return;
+              const last = page.items.at(-1)?.id;
+              if (page.more && (!last || (cursor && last >= cursor))) throw new Error();
+              rows.push(...page.items.filter(row => !refreshing || row.id > newestCheck));
+              cursor = last;
+            } while (refreshing && page.more && cursor > newestCheck);
+
+            if (!before || !newestCheck) info.textContent = '';
+            if (refreshing) {
+              if (!rows.length) return;
+              const top = runs.scrollTop;
+              const height = runs.scrollHeight;
+              runs.prepend(...rows.map(checkCard));
+              if (top > 0) runs.scrollTop = top + runs.scrollHeight - height;
+            } else {
+              runs.append(...rows.map(checkCard));
+              if (!before && !rows.length) info.textContent = 'История появится после следующей синхронизации.';
+              older.hidden = !page.more;
+              older.textContent = 'Показать ещё';
+              older.onclick = () => loadChecks(cursor);
             }
-            info.remove();
-            for (const row of page.items) {
-              const card = document.createElement('div');
-              card.style.cssText = 'font-size:13px;line-height:1.6;padding:10px 0;border-bottom:1px solid #8884';
-              const title = document.createElement('strong');
-              const sync = {ok:'', partial:' · Частичная синхронизация', error:' · Ошибка синхронизации'};
-              const source = row.source === 'auto' ? 'Автоматически' :
-                row.source === 'manual' ? 'Вручную' : 'Источник неизвестен';
-              title.textContent = new Date(row.checked_at).toLocaleString('ru-RU') + ' · ' + source + ' · ' +
-                (checkLabels[row.status] || 'Неизвестно') + (sync[row.sync_status] || '');
-              const details = document.createElement('div');
-              // Import stops on the first conflict or repeated broker operation.
-              const mismatch = ['projection', 'conflict'].includes(row.status) ? '≥1' : '—';
-              const duplicate = row.status === 'duplicate' ? '≥1' : '—';
-              const possible = row.status === 'possible_duplicate' ? '≥1' : '—';
-              details.textContent = 'Расхождения: ' + (row.mismatches ?? mismatch) +
-                ' · Дубли: ' + (row.duplicates ?? duplicate) + ' · Возможные дубли: ' + (row.possible_duplicates ?? possible);
-              const notice = document.createElement('div');
-              notice.textContent = 'Telegram: ' + (telegramLabels[row.notification] || '—');
-              card.append(title, details, notice);
-              runs.append(card);
-            }
-            older.hidden = !page.more;
-            older.textContent = 'Показать ещё';
-            older.onclick = () => loadChecks(page.items[page.items.length - 1].id);
+            if (!before && rows.length) newestCheck = rows[0].id;
           } catch (_) {
             if (request !== historyRequest) return;
-            info.textContent = 'Не удалось загрузить историю.';
-            older.hidden = false;
-            older.textContent = 'Повторить';
-            older.onclick = () => { info.remove(); loadChecks(before); };
+            if (refreshing) {
+              info.textContent = 'Не удалось обновить историю. Повторим автоматически.';
+            } else {
+              older.hidden = false;
+              older.textContent = 'Повторить загрузку';
+              older.onclick = () => loadChecks(before);
+              if (!before) info.textContent = 'Не удалось загрузить историю.';
+            }
+          } finally {
+            if (request === historyRequest) {
+              loadingChecks = false;
+              older.disabled = false;
+            }
           }
         }
         historyBox.addEventListener('toggle', () => {
-          if (historyBox.open && _currentSyncPortfolioId) loadChecks();
+          clearInterval(historyTimer);
+          if (historyBox.open) {
+            loadChecks();
+            historyTimer = setInterval(() => loadChecks(), 15000);
+          } else {
+            resetChecks();
+          }
         });
+        document.addEventListener('visibilitychange', () => loadChecks());
 
         async function loadTbankSyncStatus(portfolioId) {
-          historyRequest++;
-          runs.replaceChildren();
-          older.hidden = true;
+          if (historyPortfolioId !== portfolioId) resetChecks();
+          historyPortfolioId = portfolioId;
           historyBox.hidden = !portfolioId;
           _currentSyncPortfolioId = portfolioId;
-          if (portfolioId && historyBox.open) loadChecks();
+          loadChecks();
           _pendingRemovalTickers = [];
           tbankRemovalModal.style.display = 'none';
           tbankSyncStatusBox.style.display = 'none';
@@ -4960,6 +5014,7 @@
             // Refresh table
             syncTableFromServer().catch(() => {});
           } catch (err) {
+            if (pid === _currentSyncPortfolioId) loadChecks();
             setStatus(tbankStatusEl, err.message, true);
           } finally {
             tbankSyncNowBtn.disabled = false;
