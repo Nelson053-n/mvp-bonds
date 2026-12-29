@@ -241,8 +241,9 @@ def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: da
     short and ends flat:
     * fresh — sells executed after the previous observation, no buys after it;
     * historical — every fill executed before the previous observation, and
-      the holdings before the first sale match the local row. A sync that
-      missed the sale window must not pin a proven exit in manual review.
+      the local row matches the holdings at some sale boundary. A sync that
+      missed the sale window (including staged sales frozen mid-exit) must
+      not pin a proven exit in manual review.
     Tied fills sharing one timestamp are accepted only when each carries a
     unique trade number: multi-fill orders report a single execution time.
     """
@@ -300,23 +301,26 @@ def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: da
         balance = Decimal(0)
         local = Decimal(str(item["quantity"]))
         after_checkpoint = False
-        pre_checkpoint_sale = False
+        sold = False
+        # Holdings at a sale boundary (before or after any sale group). A row
+        # frozen mid-exit by staged sales across syncs matches one of them.
+        sale_boundaries: set[Decimal] = set()
         for when, change in sorted(fills.items()):
             if when > checkpoint:
                 if change > 0 or (not after_checkpoint and balance != local):
                     return False
                 after_checkpoint = True
-            elif historical and change < 0 and not pre_checkpoint_sale:
-                # The row must match the holdings right before the first sale.
-                if balance != local:
-                    return False
-                pre_checkpoint_sale = True
+            elif historical and change < 0:
+                sale_boundaries.add(balance)
+                sold = True
             balance += change
             if balance < 0:
                 return False
+            if historical and change < 0:
+                sale_boundaries.add(balance)
         if after_checkpoint:
             return balance == 0
-        return historical and pre_checkpoint_sale and balance == 0
+        return historical and sold and balance == 0 and local in sale_boundaries
     except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
         return False
 

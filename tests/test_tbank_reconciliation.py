@@ -722,6 +722,38 @@ async def test_board_change_with_transfer_stays_pending(broker):
     assert b.db.get_tbank_items(b.pid)
 
 
+async def test_staged_sale_with_intermediate_row_closes(broker):
+    """A row frozen mid-exit by staged sales matches a sale boundary."""
+    b = broker
+    b.hold(6)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_staged_sale_with_full_row_closes(broker):
+    """Both staged sales missed the sync window; the row still shows the full lot."""
+    b = broker
+    b.hold(10)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_staged_sale_with_unrelated_row_stays_pending(broker):
+    b = broker
+    b.hold(7)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
+    assert b.db.get_tbank_items(b.pid)
+
+
 async def test_pending_endpoint_lists_only_owned_sync_portfolios(broker, client, auth_headers):
     b = broker
     b.hold()
