@@ -105,7 +105,7 @@ def broker(monkeypatch, storage_service, client, auth_headers):
 @pytest.mark.parametrize("case", [
     "partial", "rebuy", "old_sale", "fraction", "missing_buy", "partial_fill",
     "duplicate", "unknown", "same_time", "future", "wrong_account", "wrong_figi",
-    "unfinished_page", "empty_snapshot", "unpriced", "other_missing", "inconsistent_total",
+    "unfinished_page", "empty_snapshot", "unpriced", "inconsistent_total",
     "no_snapshot", "other_account", "same_ticker", "renamed", "no_checkpoint",
     "no_fills", "cancelled", "repeated_cursor", "unavailable", "no_timezone", "bad_order",
     "late_execution", "duplicate_position", "negative", "no_quantity", "old_window", "lost_coupon",
@@ -144,8 +144,6 @@ async def test_unproven_sale_keeps_position_and_exact_coupon_row(broker, case):
         b.snapshot["positions"] = []
     elif case == "unpriced":
         b.snapshot["positions"].append(dict(position("A"), averagePositionPrice=None))
-    elif case == "other_missing":
-        b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
     elif case == "inconsistent_total":
         b.snapshot["totalAmountBonds"] = {"units": "1000"}
     elif case == "no_snapshot":
@@ -648,3 +646,134 @@ def test_sales_exclude_redemption_and_handle_uncertainty():
     assert sale_history(entries, [dict(position("A"), figi="market")], set())[0]['profit'] is None
     entries[1]["cash_flow"]["currency"] = "usd"
     assert sale_history(entries, [], set())[0]['profit'] is None
+
+
+async def test_proven_exit_closes_while_ambiguous_ticker_stays_pending(broker):
+    """One unproven ticker must not pin a reconciled sale in manual review."""
+    b = broker
+    b.hold()
+    b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
+    b.db.update_sync_status(b.pid, b.seen, "PENDING_REMOVAL:B")
+    result = await b.sync()
+    assert result["removed"] == 1 and result["removed_candidates"] == ["B"]
+    assert [i["ticker"] for i in b.db.get_tbank_items(b.pid)] == ["B"]
+    status = (await b.request("status")).json()
+    assert status["pending_removal"] == ["B"] and not status["last_sync_error"]
+
+
+async def test_multifill_sale_with_tied_timestamps_closes(broker):
+    """A multi-fill order reports one execution time for every partial fill."""
+    b = broker
+    b.hold()
+    sell = b.journal["items"][0]
+    when = sell["date"]
+    sell["tradesInfo"] = {"trades": [
+        {"num": "t1", "date": when, "quantity": "4"},
+        {"num": "t2", "date": when, "quantity": "6"},
+    ]}
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_historical_proven_exit_closes_without_fresh_sale(broker):
+    """A sale executed before the previous observation is still a proven exit."""
+    b = broker
+    b.hold()
+    b.journal["items"] = [trade("SELL", -6), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_historical_exit_with_stale_row_stays_pending(broker):
+    """The local row must match the holdings right before the first sale."""
+    b = broker
+    b.hold(7)
+    b.journal["items"] = [trade("SELL", -6), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
+    assert b.db.get_tbank_items(b.pid)
+
+
+async def test_board_change_figi_reconciles_full_exit(broker):
+    """Purchases under the old board FIGI reconcile with the sale under the new one."""
+    b = broker
+    b.hold()
+    old_buy = dict(b.journal_buy, figi="F-OLD")
+    b.journal["items"] = [b.journal["items"][0], old_buy,
+                          trade("COUPON", -5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_board_change_with_transfer_stays_pending(broker):
+    b = broker
+    b.hold()
+    old_buy = dict(b.journal_buy, figi="F-OLD")
+    b.journal["items"] = [b.journal["items"][0], old_buy,
+                          trade("INPUT_SECURITIES", -8, figi="F-OLD"),
+                          trade("COUPON", -5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
+    assert b.db.get_tbank_items(b.pid)
+
+
+async def test_staged_sale_with_intermediate_row_closes(broker):
+    """A row frozen mid-exit by staged sales matches a sale boundary."""
+    b = broker
+    b.hold(6)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_staged_sale_with_full_row_closes(broker):
+    """Both staged sales missed the sync window; the row still shows the full lot."""
+    b = broker
+    b.hold(10)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 1 and not result["removed_candidates"]
+    assert not b.db.get_tbank_items(b.pid)
+
+
+async def test_staged_sale_with_unrelated_row_stays_pending(broker):
+    b = broker
+    b.hold(7)
+    b.journal["items"] = [trade("SELL", -5, 6), trade("SELL", -6, 4), b.journal_buy,
+                          trade("COUPON", -6.5, payment={"units": "48"})]
+    result = await b.sync()
+    assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
+    assert b.db.get_tbank_items(b.pid)
+
+
+async def test_pending_endpoint_lists_only_owned_sync_portfolios(broker, client, auth_headers):
+    b = broker
+    b.hold()
+    b.journal["items"] = []
+    assert (await b.sync())["removed_candidates"] == ["A"]
+    from app.services.auth_service import auth_service
+    other = auth_service.register("pending_other", "synthetic")
+    other_pid = b.db.create_portfolio(other["user_id"], "Other sync")
+    b.db.upsert_sync_config(other_pid, "fake", "test", "account", True)
+    b.db.update_sync_status(other_pid, b.seen, "PENDING_REMOVAL:Z")
+    try:
+        r = await client.get("/tbank/sync/pending", headers=auth_headers)
+        assert r.status_code == 200
+        items = r.json()["items"]
+        assert {"portfolio_id": b.pid, "name": "Synthetic T-Bank", "tickers": ["A"]} in items
+        assert all(i["portfolio_id"] != other_pid for i in items)
+        r2 = await client.get("/tbank/sync/pending",
+                              headers={"Authorization": "Bearer " + other["access_token"]})
+        assert r2.json()["items"] == [
+            {"portfolio_id": other_pid, "name": "Other sync", "tickers": ["Z"]}]
+        assert (await client.get("/tbank/sync/pending")).status_code in (401, 403)
+    finally:
+        b.db.delete_portfolio(other_pid)

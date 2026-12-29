@@ -193,3 +193,18 @@ async def test_legacy_payment_review_preserves_manual_access(monkeypatch):
     row, = storage_service.get_pro_payments()
     assert row["status"] == "refunded" and row["review_required"]
     assert storage_service.get_user_by_id(uid)["pro_until"] == "2031-01-01"
+
+
+
+def test_revenue_by_day_window_anchors_to_utc_not_host_date(monkeypatch) -> None:
+    """A host whose local date is ahead of UTC must not drop today's payments."""
+    from datetime import date as real_date, datetime, timedelta, timezone
+    assert billing._record_donation(_payment()) is True
+
+    class ShiftedDate(real_date):
+        @classmethod
+        def today(cls):
+            return datetime.now(timezone.utc).date() + timedelta(days=1)
+
+    monkeypatch.setattr('datetime.date', ShiftedDate)
+    assert storage_service.get_revenue_by_day(1)['total'] == 300.0

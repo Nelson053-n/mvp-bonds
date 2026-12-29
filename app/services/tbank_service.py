@@ -234,10 +234,23 @@ def _redemption(item, ops, bonds, snapshot):
 
 
 def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: datetime) -> bool:
-    """Reconcile executed units at the previous observation and before this snapshot."""
+    """Prove a full exit from the broker journal.
+
+    Two proven regimes, both requiring executed BUY/SELL fills (an unfilled
+    order remainder never changes holdings) and a replay that never goes
+    short and ends flat:
+    * fresh — sells executed after the previous observation, no buys after it;
+    * historical — every fill executed before the previous observation, and
+      the local row matches the holdings at some sale boundary. A sync that
+      missed the sale window (including staged sales frozen mid-exit) must
+      not pin a proven exit in manual review.
+    Tied fills sharing one timestamp are accepted only when each carries a
+    unique trade number: multi-fill orders report a single execution time.
+    """
     try:
         checkpoint = _instant(seen)
-        fills = {}
+        fills: dict[datetime, Decimal] = {}
+        fill_numbered: dict[datetime, bool] = {}
         trade_ids = set()
         for op in operations:
             kind = op["operation_type"]
@@ -253,38 +266,61 @@ def _confirmed_close(item: dict, operations: list[dict], seen: str, snapshot: da
             if (_TYPE_MAP.get(op["instrumentType"]) != item["instrument_type"]
                     or op["ticker"] != item["ticker"]):
                 return False
+            # Executed orders may have an unfilled remainder. Only fills change holdings.
             qty = Decimal(op["quantity"])
-            if qty <= 0 or Decimal(op["quantityRest"]) != 0 or Decimal(op["quantityDone"]) != qty:
+            done = Decimal(op["quantityDone"])
+            rest = Decimal(op["quantityRest"])
+            if qty <= 0 or done <= 0 or rest < 0 or done + rest != qty:
                 return False
             # The order timestamp can precede execution, including across a sync.
             order = _instant(op["date"])
             executed = Decimal(0)
             for trade in op["tradesInfo"]["trades"]:
-                if trade.get("num"):
-                    if trade["num"] in trade_ids:
+                num = trade.get("num")
+                if num:
+                    if num in trade_ids:
                         return False
-                    trade_ids.add(trade["num"])
+                    trade_ids.add(num)
                 when = _instant(trade["date"])
                 units = Decimal(trade["quantity"])
-                if units <= 0 or when in fills or when == checkpoint or not order <= when < snapshot:
+                if units <= 0 or when == checkpoint or not order <= when < snapshot:
                     return False
-                fills[when] = sign * units
+                if when in fills:
+                    # Same-instant fills are unambiguous only with unique trade numbers.
+                    if not num or not fill_numbered[when]:
+                        return False
+                    fills[when] += sign * units
+                else:
+                    fills[when] = sign * units
+                    fill_numbered[when] = bool(num)
                 executed += units
-            if executed != qty:
+            if executed != done:
                 return False
 
+        historical = all(when < checkpoint for when in fills)
         balance = Decimal(0)
         local = Decimal(str(item["quantity"]))
         after_checkpoint = False
+        sold = False
+        # Holdings at a sale boundary (before or after any sale group). A row
+        # frozen mid-exit by staged sales across syncs matches one of them.
+        sale_boundaries: set[Decimal] = set()
         for when, change in sorted(fills.items()):
             if when > checkpoint:
                 if change > 0 or (not after_checkpoint and balance != local):
                     return False
                 after_checkpoint = True
+            elif historical and change < 0:
+                sale_boundaries.add(balance)
+                sold = True
             balance += change
             if balance < 0:
                 return False
-        return after_checkpoint and balance == 0
+            if historical and change < 0:
+                sale_boundaries.add(balance)
+        if after_checkpoint:
+            return balance == 0
+        return historical and sold and balance == 0 and local in sale_boundaries
     except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation):
         return False
 
@@ -789,24 +825,61 @@ class TBankService:
         if len(raw) != len(api_items) and not errors:
             errors.append("неполные данные по бумагам")
         # A filtered raw row, an unexplained second omission or any partial
-        # write makes the snapshot unsafe for *all* automatic removals.
+        # write makes the snapshot unsafe for automatic removals. Proven exits
+        # are closed per position: one ambiguous ticker must not pin every
+        # other reconciled sale in manual review.
         pending = cfg["last_sync_error"] or ""
         can_redeem = not pending or pending.startswith("PENDING_REMOVAL:")
-        if (missing and not errors and cfg["last_operations_sync_at"] and cfg["last_sync_at"]
-                and all(i["figi"]
-                        and db_tickers[i["ticker"]] == db_figis[i["figi"]] == 1
-                        and (i["figi"] in redemptions or journal_figis[i["ticker"]] == {i["figi"]})
-                        and _covers_prior(totals.get(i["figi"], {}), previous.get(i["figi"], {}))
-                        and ((can_redeem and i["figi"] in redemptions
-                              and receipts.get(i["figi"], 0) == sum(
-                                  op["coupon_minor"] for op in journal[i["figi"]]
-                                  if op.get("coupon_currency") == "rub"))
-                             or (not pending and _confirmed_close(
-                                 i, journal[i["figi"]], cfg["last_sync_at"], snapshot)))
-                        for i in missing)):
+        closeable = []
+        if missing and not errors and cfg["last_operations_sync_at"] and cfg["last_sync_at"]:
+            held_figis = set(figis)
+            for i in missing:
+                figi, ticker = i["figi"], i["ticker"]
+                if not (figi and db_tickers[ticker] == db_figis[figi] == 1):
+                    continue
+                if (can_redeem and figi in redemptions
+                        and _covers_prior(totals.get(figi, {}), previous.get(figi, {}))
+                        and receipts.get(figi, 0) == sum(
+                            op["coupon_minor"] for op in journal[figi]
+                            if op.get("coupon_currency") == "rub")):
+                    closeable.append(i)
+                    continue
+                figi_set = journal_figis.get(ticker, set())
+                if figi not in figi_set:
+                    continue
+                other_figis = figi_set - {figi}
+                if other_figis & held_figis or any(db_figis.get(f) for f in other_figis):
+                    continue  # another board of this ticker is still held — needs review
+                if any(op["operation_type"] in ("OPERATION_TYPE_SELL", "OPERATION_TYPE_SELL_CARD")
+                       for f in other_figis for op in journal[f]):
+                    continue  # the exit must be under the row's own FIGI, not a lookalike
+                if len(figi_set) == 1:
+                    ops = journal[figi]
+                    data, prior = totals.get(figi, {}), previous.get(figi, {})
+                else:
+                    # A board change (e.g. default restructuring TCS00→TCS97) keeps the
+                    # purchases under the old FIGI: reconcile the whole ticker history.
+                    seen_ids, ops = set(), []
+                    for key in sorted(figi_set):
+                        for op in journal[key]:
+                            if op["id"] not in seen_ids:
+                                seen_ids.add(op["id"])
+                                ops.append(op)
+                    datas = [totals[f] for f in figi_set if f in totals]
+                    priors = [previous[f] for f in figi_set if f in previous]
+                    buys = [d["first_buy"] for d in datas if d.get("first_buy")]
+                    prior_buys = [p["first_buy_date"] for p in priors if p.get("first_buy_date")]
+                    data = {"coupons": round(sum(d.get("coupons", 0) for d in datas), 2),
+                            "first_buy": min(buys) if buys else None}
+                    prior = {"coupons_total": sum(p.get("coupons_total", 0) for p in priors),
+                             "first_buy_date": min(prior_buys) if prior_buys else None}
+                if _covers_prior(data, prior) and _confirmed_close(i, ops, cfg["last_sync_at"], snapshot):
+                    closeable.append(i)
+        if closeable:
             try:
-                removed = storage.close_tbank_items(cfg, missing, redemptions=redemptions)
-                missing = []
+                removed = storage.close_tbank_items(cfg, closeable, redemptions=redemptions)
+                closed = {i["ticker"] for i in closeable}
+                missing = [i for i in missing if i["ticker"] not in closed]
             except Exception as exc:
                 logger.warning("T-Bank close failed for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
                 errors.extend(i["ticker"] for i in missing)
