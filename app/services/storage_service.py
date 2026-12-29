@@ -1808,12 +1808,14 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
     def get_revenue_by_day(self, days: int = 30) -> dict:
         """Daily succeeded-payment revenue for the last `days` days (admin chart).
 
-        Groups by the UTC date in created_at (ISO string). Returns rows for every
+        Groups by the UTC date in created_at (ISO string); the window is anchored
+        to the current UTC date, never the host local date. Returns rows for every
         day in the window (zero-filled), oldest first, plus a period total.
         """
-        from datetime import date, timedelta
+        from datetime import datetime, timedelta, timezone
         days = max(1, min(int(days), 365))
-        start = (date.today() - timedelta(days=days - 1)).isoformat()
+        today = datetime.now(timezone.utc).date()
+        start = (today - timedelta(days=days - 1)).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
                 """SELECT substr(created_at, 1, 10) AS d,
@@ -1829,7 +1831,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
         total_sum = 0.0
         total_cnt = 0
         for i in range(days):
-            d = (date.today() - timedelta(days=days - 1 - i)).isoformat()
+            d = (today - timedelta(days=days - 1 - i)).isoformat()
             amount, cnt = by_day.get(d, (0.0, 0))
             total_sum += amount
             total_cnt += cnt
