@@ -4376,6 +4376,8 @@
           }).catch(err => console.error('Failed to update totals:', err));
           // Check for positions that need reconciliation
           checkPendingRemovalBanner(portfolioId).catch(() => {});
+        } else if (!isReadOnly && isAllMode) {
+          checkPendingRemovalAllBanner().catch(() => {});
         }
       }
 
@@ -4395,6 +4397,7 @@
             return;
           }
           _soldBanner._pid     = pid;
+          _soldBanner._all    = null;
           _soldBanner._tickers = s.pending_removal;
           _soldBannerList.textContent = 'Закрытие не подтверждено. Позиции сохранены в BondAI — ' + s.pending_removal.join(', ');
           _soldBanner.style.display = '';
@@ -4403,26 +4406,67 @@
         }
       }
 
+      async function checkPendingRemovalAllBanner() {
+        try {
+          const r = await apiFetch('/tbank/sync/pending');
+          if (!r.ok) { _soldBanner.style.display = 'none'; return; }
+          const s = await r.json();
+          if (!isAllMode || isReadOnly) return;
+          const items = (s.items || []).filter(i => i.tickers && i.tickers.length);
+          if (!items.length) { _soldBanner.style.display = 'none'; return; }
+          _soldBanner._pid = null;
+          _soldBanner._all = items;
+          _soldBannerList.textContent = 'Закрытие не подтверждено. Позиции сохранены в BondAI — '
+            + items.map(i => i.name + ': ' + i.tickers.join(', ')).join('; ');
+          _soldBanner.style.display = '';
+        } catch (_) {
+          _soldBanner.style.display = 'none';
+        }
+      }
+
       document.getElementById('sold-banner-sync-btn').addEventListener('click', async () => {
+        const all     = _soldBanner._all;
         const pid     = _soldBanner._pid;
         const tickers = _soldBanner._tickers || [];
-        if (!pid || pid !== portfolioId || !tickers.length) return;
+        if (!all && (!pid || pid !== portfolioId || !tickers.length)) return;
         const btn = document.getElementById('sold-banner-sync-btn');
         btn.disabled = true;
         btn.textContent = 'Удаляю…';
         try {
-          const r = await apiFetch('/tbank/sync/confirm-removal', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ portfolio_id: pid, tickers, confirm: true }),
-          });
-          const res = await r.json();
-          if (r.ok) {
-            setStatus(tableStatusEl, 'Удалено ' + res.removed + ' позиций из портфеля');
-            _soldBanner.style.display = 'none';
+          if (all) {
+            let removed = 0, failed = 0;
+            for (const it of all) {
+              try {
+                const r = await apiFetch('/tbank/sync/confirm-removal', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ portfolio_id: it.portfolio_id, tickers: it.tickers, confirm: true }),
+                });
+                const res = await r.json();
+                if (r.ok) removed += res.removed || 0; else failed++;
+              } catch (_) { failed++; }
+            }
+            if (failed) {
+              setStatus(tableStatusEl, 'Удалено ' + removed + '; часть портфелей не подтвердилась — обновите список', true);
+            } else {
+              setStatus(tableStatusEl, 'Удалено ' + removed + ' позиций из портфелей');
+              _soldBanner.style.display = 'none';
+            }
             syncTableFromServer().catch(() => {});
           } else {
-            setStatus(tableStatusEl, res.detail || 'Обновите портфель и повторите сверку', true);
+            const r = await apiFetch('/tbank/sync/confirm-removal', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ portfolio_id: pid, tickers, confirm: true }),
+            });
+            const res = await r.json();
+            if (r.ok) {
+              setStatus(tableStatusEl, 'Удалено ' + res.removed + ' позиций из портфеля');
+              _soldBanner.style.display = 'none';
+              syncTableFromServer().catch(() => {});
+            } else {
+              setStatus(tableStatusEl, res.detail || 'Обновите портфель и повторите сверку', true);
+            }
           }
         } catch (_) {
           setStatus(tableStatusEl, 'Не удалось подтвердить удаление', true);
@@ -4432,17 +4476,22 @@
       });
 
       document.getElementById('sold-banner-keep-btn').addEventListener('click', async () => {
+        const all     = _soldBanner._all;
         const pid     = _soldBanner._pid;
         const tickers = _soldBanner._tickers || [];
         _soldBanner.style.display = 'none';
-        if (!pid || pid !== portfolioId || !tickers.length) return;
-        try {
-          await apiFetch('/tbank/sync/confirm-removal', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ portfolio_id: pid, tickers, confirm: false }),
-          });
-        } catch (_) {}
+        const targets = all
+          ? all.map(i => ({ portfolio_id: i.portfolio_id, tickers: i.tickers }))
+          : (pid && pid === portfolioId && tickers.length ? [{ portfolio_id: pid, tickers }] : []);
+        for (const t of targets) {
+          try {
+            await apiFetch('/tbank/sync/confirm-removal', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ portfolio_id: t.portfolio_id, tickers: t.tickers, confirm: false }),
+            });
+          } catch (_) {}
+        }
       });
 
       // ── ADD FORM (legacy stubs — форма перенесена в #add-instrument-modal) ───────

@@ -375,6 +375,24 @@ async def tbank_sync_status(
     }
 
 
+@router.get("/sync/pending")
+async def tbank_sync_pending(current_user: dict = Depends(get_current_user)) -> dict:
+    """Pending removals across the user's sync-enabled portfolios.
+
+    The all-portfolios view has no single portfolio to query, so it asks for
+    every reconciliation the user still has to confirm.
+    """
+    items = []
+    for portfolio in storage_service.get_portfolios(current_user["sub"]):
+        cfg = storage_service.get_sync_config(portfolio["id"])
+        if not cfg or not cfg["sync_enabled"]:
+            continue
+        tickers = parse_pending_removal(cfg.get("last_sync_error"))
+        if tickers:
+            items.append({"portfolio_id": portfolio["id"], "name": portfolio["name"], "tickers": tickers})
+    return {"items": items}
+
+
 @router.post("/sync/disable")
 async def tbank_sync_disable(
     payload: TBankSyncDisableInput,
