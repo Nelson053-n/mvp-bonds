@@ -89,7 +89,7 @@ def _calculate(rows, balance, currency):
                 fees=charges/100, profit=(proceeds-cost-charges)/100, warning=warning)
 
 
-def sale_history(operations, positions, redeemed):
+def sale_history(operations, positions, redeemed, *, pending=()):
     groups = defaultdict(list)
     for op in operations:
         if op.get("instrumentType") in ("share", "bond", "etf"):
@@ -100,8 +100,11 @@ def sale_history(operations, positions, redeemed):
         if not sales:
             continue
         last = max(sales, key=_time)
-        refs = {o["figi"] for o in rows}
         ticker = last["ticker"]
+        if ticker.upper() in pending:
+            continue  # Unresolved groups must not block an independent sale.
+        # A fee can share the asset UID without carrying a position identifier.
+        refs = {o["figi"] for o in rows if o.get("figi")}
         if last["instrumentType"] == "bond" and ticker in redeemed:
             continue
         currency = (last.get("cash_flow") or {}).get("currency", "").lower()

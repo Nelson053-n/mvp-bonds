@@ -845,7 +845,7 @@ class TBankService:
                     closeable.append(i)
                     continue
                 figi_set = journal_figis.get(ticker, set())
-                if figi not in figi_set:
+                if figi not in figi_set or any(not isinstance(f, str) or not f.strip() for f in figi_set):
                     continue
                 other_figis = figi_set - {figi}
                 if other_figis & held_figis or any(db_figis.get(f) for f in other_figis):
@@ -877,9 +877,14 @@ class TBankService:
                     closeable.append(i)
         if closeable:
             try:
-                removed = storage.close_tbank_items(cfg, closeable, redemptions=redemptions)
                 closed = {i["ticker"] for i in closeable}
-                missing = [i for i in missing if i["ticker"] not in closed]
+                remaining = [i for i in missing if i["ticker"] not in closed]
+                partial = None
+                if remaining:
+                    partial = dict(since=since.isoformat(), operations=operations, positions=positions,
+                                   pending={i["ticker"] for i in remaining}, cash=cash)
+                removed = storage.close_tbank_items(cfg, closeable, redemptions=redemptions, partial=partial)
+                missing = remaining
             except Exception as exc:
                 logger.warning("T-Bank close failed for portfolio_id=%d: %s", portfolio_id, type(exc).__name__)
                 errors.extend(i["ticker"] for i in missing)

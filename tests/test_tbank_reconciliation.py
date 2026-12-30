@@ -1,5 +1,6 @@
 """The cabinet's T-Bank sync routes, with only broker I/O and credentials replaced."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -646,6 +647,58 @@ def test_sales_exclude_redemption_and_handle_uncertainty():
     assert sale_history(entries, [dict(position("A"), figi="market")], set())[0]['profit'] is None
     entries[1]["cash_flow"]["currency"] = "usd"
     assert sale_history(entries, [], set())[0]['profit'] is None
+
+
+@pytest.mark.parametrize("figi", [None, ""])
+async def test_missing_fee_figi_keeps_sale_pending(broker, figi):
+    b = broker
+    b.hold()
+    b.snapshot["positions"][0]["figi"] = "RUB"
+    fee = trade("BROKER_FEE", -1, 0, payment=dict(units="-1", currency="rub"), figi=figi)
+    if figi is None:
+        del fee["figi"]
+    b.journal["items"].insert(0, fee)
+    result = await b.sync()
+    assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
+    assert len(b.db.get_tbank_items(b.pid)) == 1
+
+
+async def test_mixed_exit_rolls_back_on_cash_write_failure(broker):
+    b = broker
+    b.hold()
+    b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
+    with b.db._connect() as conn:
+        conn.execute(f"""CREATE TRIGGER fail_cash BEFORE UPDATE OF cash_balance ON portfolio_sync
+                         WHEN NEW.portfolio_id={int(b.pid)} BEGIN SELECT RAISE(ABORT, 'cash'); END""")
+    try:
+        result = await b.sync()
+        assert result["removed"] == 0
+        assert {i["ticker"] for i in b.db.get_tbank_items(b.pid)} == {"A", "B"}
+        assert not b.db.sales_history(b.pid)
+    finally:
+        with b.db._connect() as conn:
+            conn.execute("DROP TRIGGER fail_cash")
+
+
+@pytest.mark.parametrize("missing_fee_figi", [False, True])
+async def test_mixed_exit_finances(broker, missing_fee_figi):
+    b = broker
+    b.hold()
+    b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
+    for op, amount in zip(b.journal["items"], (9900, -9000)):
+        op.update(payment=dict(units=str(amount), currency="rub"), commission=dict(units="-1", currency="rub"))
+    # A complete sale for B does not match its local quantity: never book it as confirmed.
+    b.journal["items"].extend([dict(op, id="b" + op["id"], ticker="B", figi="F-B", assetUid="uid-b")
+                               for op in b.journal["items"][:2]])
+    if missing_fee_figi:
+        fee = trade("BROKER_FEE", -1, 0, ticker="B", assetUid="uid-b", payment=dict(units="-1", currency="rub"))
+        del fee["figi"]
+        b.journal["items"].insert(0, fee)
+    for expected in (1, 0):
+        result = await b.sync()
+        assert result["removed"] == expected and result["removed_candidates"] == ["B"]
+        assert b.db.sales_profit(b.pid) == 898
+        assert json.loads(b.db.get_sync_config(b.pid)["cash_balance"]) == [{"currency": "RUB", "amount": 12}]
 
 
 async def test_proven_exit_closes_while_ambiguous_ticker_stays_pending(broker):
