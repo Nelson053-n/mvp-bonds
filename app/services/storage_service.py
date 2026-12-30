@@ -2155,13 +2155,11 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                     raise ValueError("Incomplete sales journal")
             redeemed = {r[0] for r in conn.execute(
                 "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
-            items = sale_history(operations, positions, redeemed)
-            if pending:
+            items = sale_history(operations, positions, redeemed, pending=pending)
+            if pending and previous:
                 # Keep the last confirmed projection for unresolved tickers, not their apparent exits.
-                items = [i for i in items if i["ticker"].upper() not in pending]
-                if previous:
-                    items.extend(i for i in json.loads(previous[1]) if i["ticker"].upper() in pending)
-                    items.sort(key=lambda i: i["date"], reverse=True)
+                items.extend(i for i in json.loads(previous[1]) if i["ticker"].upper() in pending)
+                items.sort(key=lambda i: i["date"], reverse=True)
             conn.execute("""INSERT INTO tbank_sales VALUES (?,?,?,?,?)
                          ON CONFLICT(portfolio_id,account_id) DO UPDATE SET
                          movement_ids=excluded.movement_ids, items=excluded.items

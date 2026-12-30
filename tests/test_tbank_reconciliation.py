@@ -680,15 +680,20 @@ async def test_mixed_exit_rolls_back_on_cash_write_failure(broker):
             conn.execute("DROP TRIGGER fail_cash")
 
 
-async def test_mixed_exit_finances(broker):
+@pytest.mark.parametrize("missing_fee_figi", [False, True])
+async def test_mixed_exit_finances(broker, missing_fee_figi):
     b = broker
     b.hold()
     b.db.add_item("B", "bond", 6, 100, b.pid, source="tbank", figi="F-B")
     for op, amount in zip(b.journal["items"], (9900, -9000)):
         op.update(payment=dict(units=str(amount), currency="rub"), commission=dict(units="-1", currency="rub"))
     # A complete sale for B does not match its local quantity: never book it as confirmed.
-    b.journal["items"].extend([dict(op, id="b" + op["id"], ticker="B", figi="F-B")
+    b.journal["items"].extend([dict(op, id="b" + op["id"], ticker="B", figi="F-B", assetUid="uid-b")
                                for op in b.journal["items"][:2]])
+    if missing_fee_figi:
+        fee = trade("BROKER_FEE", -1, 0, ticker="B", assetUid="uid-b", payment=dict(units="-1", currency="rub"))
+        del fee["figi"]
+        b.journal["items"].insert(0, fee)
     for expected in (1, 0):
         result = await b.sync()
         assert result["removed"] == expected and result["removed_candidates"] == ["B"]
