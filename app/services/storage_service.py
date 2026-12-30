@@ -2128,19 +2128,21 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                                (pid, account)).fetchone()
         return row[0] if row else None
 
-    def record_sales(self, cfg, since, operations, positions):
+    def record_sales(self, cfg, since, operations, positions, *, transaction=None, pending=()):
+        from contextlib import nullcontext
         from app.services.tbank_sales import sale_history
         pid, account = cfg["portfolio_id"], cfg["tbank_account_id"]
         ids = sorted(o["id"] for o in operations if o.get("instrumentType") in ("bond", "share", "etf")
                      and o["operation_type"].removeprefix("OPERATION_TYPE_") in
                      ("BUY", "BUY_CARD", "SELL", "SELL_CARD", "BROKER_FEE", "BOND_REPAYMENT", "BOND_REPAYMENT_FULL"))
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with (self._connect() if transaction is None else nullcontext(transaction)) as conn:
+            if transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("""SELECT 1 FROM portfolio_sync WHERE portfolio_id=? AND tbank_account_id=?
                                    AND sync_enabled=1 AND last_sync_at IS ?""",
                                 (pid, account, cfg["last_sync_at"])).fetchone():
                 raise ValueError("Sync changed")
-            previous = conn.execute("SELECT movement_ids FROM tbank_sales WHERE portfolio_id=? AND account_id=?",
+            previous = conn.execute("SELECT movement_ids, items FROM tbank_sales WHERE portfolio_id=? AND account_id=?",
                                     (pid, account)).fetchone()
             if previous:
                 prior_ids = set(json.loads(previous[0]))
@@ -2154,6 +2156,12 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             redeemed = {r[0] for r in conn.execute(
                 "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
             items = sale_history(operations, positions, redeemed)
+            if pending:
+                # Keep the last confirmed projection for unresolved tickers, not their apparent exits.
+                items = [i for i in items if i["ticker"].upper() not in pending]
+                if previous:
+                    items.extend(i for i in json.loads(previous[1]) if i["ticker"].upper() in pending)
+                    items.sort(key=lambda i: i["date"], reverse=True)
             conn.execute("""INSERT INTO tbank_sales VALUES (?,?,?,?,?)
                          ON CONFLICT(portfolio_id,account_id) DO UPDATE SET
                          movement_ids=excluded.movement_ids, items=excluded.items
@@ -2211,7 +2219,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     def close_tbank_items(
         self, cfg: dict, items: list[dict], *, resolve: bool = False, remaining_error: str | None = None,
-        redemptions: dict | None = None,
+        redemptions: dict | None = None, partial: dict | None = None,
     ) -> int:
         """Soft-close an unchanged batch atomically. Coupon history belongs to the account."""
         from datetime import datetime, timezone
@@ -2243,6 +2251,12 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                     raise ValueError("Позиция изменилась во время сверки")
                 if redemptions and item["figi"] in redemptions:
                     self.insert_redemption(conn, pid, cfg["tbank_account_id"], redemptions[item["figi"]])
+            if partial:
+                # A failed projection must roll back the soft-close too.
+                self.record_sales(cfg, partial["since"], partial["operations"], partial["positions"],
+                                  transaction=conn, pending=partial["pending"])
+                conn.execute("UPDATE portfolio_sync SET cash_balance=?, cash_updated_at=? WHERE portfolio_id=?",
+                             (json.dumps(partial["cash"], ensure_ascii=False), now, pid))
             if resolve:
                 conn.execute("UPDATE portfolio_sync SET last_sync_error=? WHERE portfolio_id=?",
                              (remaining_error, pid))
