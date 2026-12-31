@@ -296,7 +296,37 @@ async def tbank_sync_enable(
 async def sales(response: Response, portfolio_id: int, current_user: dict = Depends(get_current_user)) -> dict:
     _get_portfolio_or_403(portfolio_id, current_user["sub"])
     response.headers["Cache-Control"] = "private, no-store"
-    return {"items": storage_service.sales_history(portfolio_id)}
+    cfg = storage_service.get_sync_config(portfolio_id)
+    items = storage_service.sales_history(portfolio_id)
+    for row in items:
+        row["provisional"] = bool(cfg and row["currency"] == "rub" and row.get("profit") is not None
+                                  and row["warning"] == "Комиссия не подтверждена"
+                                  and (not cfg["bonds_only"] or row["type"] == "bond"))
+    return {"items": items, "finance": bool(cfg and cfg["sync_enabled"])}
+
+
+@router.get("/sync/finance")
+async def finance(response: Response, portfolio_id: int, current_user: dict = Depends(get_current_user)) -> dict:
+    import asyncio
+    from app.services.crypto_utils import decrypt_and_maybe_migrate
+    from app.services.tbank_finance import load_report
+
+    uid = current_user["sub"]
+    _get_portfolio_or_403(portfolio_id, uid)
+    cfg = storage_service.get_sync_config(portfolio_id)
+    if not cfg or not cfg["sync_enabled"] or not user_can_autosync(uid):
+        raise HTTPException(403, "Сверка доступна при активной синхронизации")
+    _charge_sync(uid)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        token, _ = decrypt_and_maybe_migrate(cfg["tbank_token_enc"])
+        data = await asyncio.wait_for(load_report(TBankService(token), cfg["tbank_account_id"]), 60)
+    except Exception:
+        raise HTTPException(502, "Не удалось получить полную историю счёта") from None
+    _get_portfolio_or_403(portfolio_id, uid)
+    if cfg != storage_service.get_sync_config(portfolio_id):
+        raise HTTPException(409, "Данные изменились. Повторите сверку")
+    return data
 
 
 @router.get("/sync/redemptions")

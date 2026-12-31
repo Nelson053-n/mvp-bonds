@@ -616,6 +616,7 @@ async def test_sales_replay(broker, client, auth_headers, case):
     row, = result.json()["items"]
     assert row["profit"] == profit + (case == "missing")
     assert bool(row["warning"]) == (case == "missing")
+    assert row["provisional"] == (case == "missing")
     assert b.db.sales_profit(b.pid) == (0 if case in ("usd", "missing") else profit)
     assert (await client.get(f"/portfolios/{b.pid}/table", headers=auth_headers)).json()["sales_profit"] == b.db.sales_profit(b.pid)
 
@@ -661,6 +662,21 @@ async def test_missing_fee_figi_keeps_sale_pending(broker, figi):
     result = await b.sync()
     assert result["removed"] == 0 and result["removed_candidates"] == ["A"]
     assert len(b.db.get_tbank_items(b.pid)) == 1
+
+
+async def test_finance_private(broker, client, auth_headers, monkeypatch):
+    from app.services import crypto_utils, tbank_finance
+    url = f"/tbank/sync/finance?portfolio_id={broker.pid}"
+    assert (await client.get(url)).status_code in (401, 403)
+    monkeypatch.setattr(crypto_utils, "decrypt_and_maybe_migrate", lambda _: ("synthetic", None))
+
+    async def fake(svc, account):
+        assert account == "account"
+        return {"xirr": 10}
+
+    monkeypatch.setattr(tbank_finance, "load_report", fake)
+    r = await client.get(url, headers=auth_headers)
+    assert r.json() == {"xirr": 10} and "no-store" in r.headers["cache-control"]
 
 
 async def test_mixed_exit_rolls_back_on_cash_write_failure(broker):
