@@ -733,7 +733,9 @@
           const profitBase = journal
             ? Number(journal.opening_value || 0) + Number(journal.deposits || 0)
             : summary.totalInvested;
-          const pctOfPortfolio = profitBase > 0
+          const pctOfPortfolio = useFull && !journal
+            ? (summary.totalInvested > 0 ? `Открытые позиции: ${(summary.totalProfit / summary.totalInvested * 100).toFixed(2)}% к стоимости покупки` : "")
+            : profitBase > 0
             ? ((headlineProfit / profitBase) * 100).toFixed(2) + t('stat.sub.ofPortfolio')
             : '\u00a0';
           const realizedCoupons = journal
@@ -4239,14 +4241,52 @@
         }
       }
 
+      function renderFinance(pid, seq, items) {
+        const el = key => document.getElementById("finance-" + key);
+        const current = () => seq === salesRequest && portfolioId === pid && !isAllMode && !isReadOnly;
+        const rub = v => v == null ? "—" : v.toLocaleString("ru-RU", {minimumFractionDigits:2, maximumFractionDigits:2}) + " ₽";
+        const est = items.filter(i => i.provisional);
+        const sum = rows => rows.reduce((n,i) => n + Math.round(i.profit * 100),0) / 100;
+        el("label").textContent = est.length ? `не подтверждена комиссия: ${est.length}` : "сверка и доходность";
+        el("sales").textContent = `Продажи по фильтру портфеля: ${rub(sum(items.filter(i => i.included)))} подтверждено.` +
+          (est.length ? ` Предварительно: ${rub(sum(est))}. Не включено в итог: ${est.map(i=>i.ticker).join(", ")}.` : "");
+        const button = el("check"), output = el("output");
+        button.disabled = false;
+        button.onclick = async () => {
+          if (!current()) return;
+          button.disabled = true;
+          output.textContent = "Сверяем операции с даты открытия счёта…";
+          try {
+            const resp = await apiFetch("/tbank/sync/finance?portfolio_id=" + encodeURIComponent(pid), {cache:"no-store"});
+            const r = await resp.json();
+            if (!current()) return;
+            if (!resp.ok) { output.textContent = typeof r.detail === "string" ? r.detail : "Сверка недоступна"; return; }
+            const amort = Object.entries(r.amortization);
+            output.textContent = [
+              `Весь брокерский счёт · ${r.start} — ${r.end} (МСК) · операций: ${r.count}`,
+              `Оценка счёта: ${rub(r.value)}. В том числе деньги в рублях: ${rub(r.cash)}`,
+              `Пополнения: ${rub(r.deposits)} · Выводы: ${rub(r.withdrawals)}`,
+              `Журнал минус остаток в рублях: ${rub(r.gap)}`,
+              r.xirr == null ? "XIRR не рассчитана: " + r.reasons.join(". ") : `Сверено в пределах копейки. Расчётная XIRR: ${r.xirr.toLocaleString("ru-RU")}% годовых с учётом дат вводов и выводов`,
+              `Амортизация облигаций в рублях: ${rub(amort.reduce((n,[,v])=>n+v,0))}`,
+              ...amort.map(([ticker,v])=> `${ticker}: ${rub(v)}`)
+            ].join("\n");
+          } catch { if (current()) output.textContent = "Не удалось загрузить отчёт. Повторите позже."; }
+          finally { if (current()) button.disabled = false; }
+        };
+        el("panel").hidden = false;
+      }
+
       let salesRequest = 0;
       async function loadSales(pid) {
         const seq = ++salesRequest;
         if (!pid || isAllMode || isReadOnly) return;
         const resp = await apiFetch('/tbank/sync/sales?portfolio_id=' + encodeURIComponent(pid), {cache:'no-store'});
         if (!resp.ok) return;
-        const {items} = await resp.json();
-        if (seq !== salesRequest || portfolioId !== pid || isAllMode || isReadOnly || !items.length) return;
+        const {items, finance} = await resp.json();
+        if (seq !== salesRequest || portfolioId !== pid || isAllMode || isReadOnly) return;
+        if (finance) renderFinance(pid, seq, items);
+        if (!items.length) return;
         const body = document.getElementById('sold-rows');
         const money = new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2, maximumFractionDigits:2});
         let pending = 0;
@@ -4310,6 +4350,8 @@
 
       async function syncTableFromServer() {
         salesRequest++;
+        document.getElementById("finance-panel").hidden = true;
+        document.getElementById("finance-output").textContent = "";
         document.getElementById('sold-securities').hidden = true;
         document.getElementById('sold-rows').replaceChildren();
         redemptionRequest++;

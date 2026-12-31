@@ -278,6 +278,13 @@
           </div>
         </div>
 
+        <details id="finance-panel" class="card" hidden style="padding:16px;overflow-wrap:anywhere">
+          <summary style="cursor:pointer;font-weight:600">Финансы Т-Банка · <span id="finance-label"></span></summary>
+          <p id="finance-sales"></p>
+          <p>Средняя цена открытых бумаг — по данным брокера. Возврат номинала не прибавляем к прибыли повторно.</p>
+          <button type="button" class="btn btn-secondary" id="finance-check">Сверить весь счёт и рассчитать XIRR</button>
+          <div id="finance-output" role="status" style="white-space:pre-line;line-height:1.6;margin-top:10px"></div>
+        </details>
         <details id="sold-securities" class="card" hidden style="padding:0">
           <summary style="padding:16px;cursor:pointer;font-weight:600">Проданные бумаги <span id="sold-count"></span></summary>
           <div style="padding:0 16px 14px;font-size:12px;color:var(--text-muted)">
@@ -1801,7 +1808,7 @@
     <script src="/static/issuer-groups.js?v=174"></script>
     <script src="/static/yield-alerts.js?v=173"></script>
     <script src="/static/alert-journal.js?v=175"></script>
-    <script src="/static/app.js?v=188"></script>
+    <script src="/static/app.js?v=195"></script>
     <script src="/static/accounting.js?v=171"></script>
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">
