@@ -78,3 +78,16 @@ def test_ambiguous_report_order():
     b.update(tradeId="first", orderId=buy["id"])
     with pytest.raises(ValueError):
         verify_report([buy], [b, dict(b, tradeId="second")])
+
+
+def test_report_multiple_short_sales_one_cover():
+    first, f = example("SELL", 1, 10, 100, 1)
+    second, s = example("SELL", 2, 10, 110, 1)
+    third, t = example("SELL", 3, 20, 220, 2)
+    cover, c = example("BUY", 4, 40, -400, 2)
+    rows = [cover, second, first, third]
+    proof = verify_report(rows, [f, s, t, c], short=True)
+    item, = sale_history(rows, [], set(), reports={"U": proof})
+    assert item["profit"] == 24 and item["verified"] and item["remaining"] == 0
+    proof = verify_report(rows[1:], [f, s, t], short=True)
+    assert sale_history(rows[1:], [], set(), reports={"U": proof})[0]["warning"]

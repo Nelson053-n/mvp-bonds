@@ -150,8 +150,8 @@ def _calculate(rows, balance, currency, proof=None):
             fee = 0
         if fee > 0 or (embedded is not None and embedded != fee):
             raise ValueError("Комиссия")
-        if short:
-            if kind not in BUY or qty != short or op["id"] not in reported:
+        if short and kind in BUY:
+            if qty != short or op["id"] not in reported:
                 raise ValueError("Нет себестоимости")
             cost -= amount + fee
             short = 0
@@ -162,7 +162,7 @@ def _calculate(rows, balance, currency, proof=None):
             if qty > units:
                 if units or not proof or not proof.get("short") or op["id"] not in reported:
                     raise ValueError("Нет себестоимости")
-                short = qty
+                short += qty
                 proceeds += amount
                 charges -= fee
                 sales += qty
