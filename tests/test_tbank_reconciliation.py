@@ -846,3 +846,31 @@ async def test_pending_endpoint_lists_only_owned_sync_portfolios(broker, client,
         assert (await client.get("/tbank/sync/pending")).status_code in (401, 403)
     finally:
         b.db.delete_portfolio(other_pid)
+
+
+async def test_report_checked_by_sync_and_table(broker, client, auth_headers):
+    b = broker
+    orders, evidence = [], []
+    for kind, h, value, commission in [('BUY', -5, -100, 1), ('SELL', -1, 125, 0)]:
+        op = trade(kind, h, assetUid='asset', payment=dict(currency='rub', units=value))
+        op['tradesInfo']['trades'][0]['num'] = str(h)
+        orders.append(op)
+        evidence.append(dict(tradeId=str(h), tradeDatetime=op['date'], figi='F-A', quantity='10',
+                             direction='Покупка' if kind == 'BUY' else 'Продажа',
+                             totalOrderAmount=dict(currency='rub', units=abs(value)),
+                             brokerCommission=dict(currency='rub', units=commission)))
+    b.journal['items'] = orders
+    assert (await b.sync())['ok']
+    assert b.db.sales_profit(b.pid) == 0
+    with b.db._connect() as conn:
+        conn.execute("INSERT INTO tbank_sale_reports VALUES (?,?,?,?)",
+                     (b.pid, 'account', 'asset', json.dumps(dict(fills=evidence))))
+    for _ in range(2):
+        assert (await b.sync())['ok']
+        url = f'/tbank/sync/sales?portfolio_id={b.pid}'
+        row, = (await client.get(url, headers=auth_headers)).json()['items']
+        assert row['profit'] == 24 and row['verified'] and row['included'] and not row['provisional']
+        assert 'fills' not in row and 'assetUid' not in row
+        assert (await client.get(f"/portfolios/{b.pid}/table", headers=auth_headers)).json()['sales_profit'] == 24
+    b.db.upsert_sync_config(b.pid, 'fake', 'test', 'other', True)
+    assert not b.db.sales_history(b.pid)

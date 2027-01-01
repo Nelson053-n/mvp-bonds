@@ -4306,7 +4306,8 @@
             if (field === 'profit' && row.included) td.className = row.profit >= 0 ? 'positive' : 'negative';
           }
           if (row.warning) pending++;
-          tr.insertCell().textContent = row.warning || (row.included ? 'Учтено' : row.currency === 'rub' ? 'Вне фильтра' : 'Отдельно');
+          const status = row.warning || (row.included ? 'Учтено' : row.currency === 'rub' ? 'Вне фильтра' : 'Отдельно');
+          tr.insertCell().textContent = row.verified ? status + ' · Сверено с отчётом' : status;
         }
         document.getElementById('sold-count').textContent = ' · ' + items.length + (pending ? ' · требуют сверки ' + pending : '');
         document.getElementById('sold-securities').hidden = false;
