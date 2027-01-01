@@ -136,7 +136,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
 
     # Latest schema version. Bump and append a (N, self._migration_vN) pair to
     # the `migrations` list in _run_migrations when adding new schema changes.
-    SCHEMA_VERSION = 29
+    SCHEMA_VERSION = 30
 
     def _get_schema_version(self, conn: sqlite3.Connection) -> int:
         """Read the current schema version, creating the tracking table if absent.
@@ -200,6 +200,7 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             (27, self._migration_v27),
             (28, self._migration_v28),
             (29, self._migration_v29),
+            (30, self._migration_v30),
         ]
 
         for version, migrate in migrations:
@@ -210,6 +211,12 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
             conn.commit()
             current = version
             logger.info("AUDIT migration applied: v%d", version)
+
+    def _migration_v30(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""CREATE TABLE IF NOT EXISTS tbank_sale_reports (
+            portfolio_id INTEGER NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL, asset_uid TEXT NOT NULL, evidence TEXT NOT NULL,
+            PRIMARY KEY(portfolio_id,account_id,asset_uid))""")
 
     def _migration_v29(self, conn: sqlite3.Connection) -> None:
         conn.execute("""CREATE TABLE IF NOT EXISTS tbank_sales (
@@ -2155,7 +2162,10 @@ class StorageService(CouponJournalMixin, AccountingMixin, ItemsMixin, MailMixin,
                     raise ValueError("Incomplete sales journal")
             redeemed = {r[0] for r in conn.execute(
                 "SELECT ticker FROM tbank_redemptions WHERE portfolio_id=? AND account_id=?", (pid, account))}
-            items = sale_history(operations, positions, redeemed, pending=pending)
+            reports = {uid: json.loads(data) for uid, data in conn.execute(
+                "SELECT asset_uid, evidence FROM tbank_sale_reports WHERE portfolio_id=? AND account_id=?",
+                (pid, account))}
+            items = sale_history(operations, positions, redeemed, pending=pending, reports=reports)
             if pending and previous:
                 # Keep the last confirmed projection for unresolved tickers, not their apparent exits.
                 items.extend(i for i in json.loads(previous[1]) if i["ticker"].upper() in pending)
